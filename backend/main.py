@@ -1,13 +1,13 @@
 """FastAPI Price Aggregator for CekHarga ID."""
 
 import asyncio
-from collections import defaultdict, deque
 import hmac
 import json
 import logging
 import time
-from typing import Optional
 import uuid
+from collections import defaultdict, deque
+
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -73,7 +73,7 @@ class CompareResponse(BaseModel):
 
 
 def verify_api_key(
-    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     settings: Settings = Depends(get_settings),
 ) -> str:
     """Validate X-API-Key header with constant-time comparison and sliding-window rate limit."""

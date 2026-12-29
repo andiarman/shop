@@ -2,7 +2,7 @@
 
 import re
 import statistics
-from typing import Dict, List, Set, Tuple
+
 from rapidfuzz import fuzz
 
 from connectors.base import ProductCandidate
@@ -12,7 +12,7 @@ ANCHOR_MAX_RATIO = 1.60
 MIN_MATCH_SCORE = 0.65
 
 # Trap keywords: accessories, used items, down payments, empty boxes
-TRAP_KEYWORDS: Set[str] = {
+TRAP_KEYWORDS: set[str] = {
     "case", "casing", "softcase", "hardcase", "silicone", "silikon",
     "tempered", "hydrogel", "anti gores", "antigores", "screen protector",
     "kabel", "cable", "charger", "adaptor", "adapter", "strap", "tali",
@@ -23,7 +23,7 @@ TRAP_KEYWORDS: Set[str] = {
 }
 
 # Seller spam words stripped before fuzzy scoring
-NOISE_WORDS: Set[str] = {
+NOISE_WORDS: set[str] = {
     "promo", "flash", "sale", "termurah", "murah", "original", "ori", "resmi",
     "garansi", "cod", "bayar", "ditempat", "gratis", "ongkir", "free", "ready",
     "stock", "stok", "terlaris", "best", "seller", "diskon", "new", "terbaru",
@@ -41,6 +41,11 @@ MODEL_CODE_PATTERN = re.compile(
     r"\b(?=[a-z0-9\-]*[a-z])(?=[a-z0-9\-]*\d)[a-z0-9\-]{2,15}\b",
     re.IGNORECASE,
 )
+
+# Variant suffixes that distinguish hardware tiers (e.g., R50i vs R50i NC, Pro vs Non-Pro)
+VARIANT_SUFFIXES: set[str] = {
+    "nc", "anc", "pro", "plus", "max", "ultra", "mini", "lite", "se", "fe", "ti", "super", "gt", "evo",
+}
 
 # Multi-pack / bundling patterns
 BUNDLE_KEYWORDS_PATTERN = re.compile(
@@ -71,14 +76,14 @@ def normalize_text(text: str) -> str:
     return " ".join(tokens)
 
 
-def extract_specs(text: str) -> Set[str]:
+def extract_specs(text: str) -> set[str]:
     """
     Extract and normalize unit specifications with equivalence conversion:
     - 1kg == 1000g
     - 1l / 1liter == 1000ml
     - 1tb == 1000gb
     """
-    specs: Set[str] = set()
+    specs: set[str] = set()
     for raw_val, raw_unit in SPEC_PATTERN.findall(text.lower()):
         val = float(raw_val)
         unit = raw_unit.lower()
@@ -103,7 +108,7 @@ def extract_specs(text: str) -> Set[str]:
     return specs
 
 
-def extract_model_codes(text: str) -> Set[str]:
+def extract_model_codes(text: str) -> set[str]:
     """Extract alphanumeric model codes while excluding unit specifications and bundle tokens."""
     raw_unit_tokens = {
         f"{v.lower()}{u.lower()}" for v, u in SPEC_PATTERN.findall(text.lower())
@@ -117,10 +122,16 @@ def extract_model_codes(text: str) -> Set[str]:
     }
 
 
-def extract_bundle_info(text: str) -> Tuple[bool, int]:
+def extract_variant_suffixes(text: str) -> set[str]:
+    """Extract hardware variant tier suffixes (e.g., nc, pro, max, ultra, lite)."""
+    tokens = set(re.findall(r"\b[a-z]+\b", text.lower()))
+    return tokens.intersection(VARIANT_SUFFIXES)
+
+
+def extract_bundle_info(text: str) -> tuple[bool, int]:
     """Detect whether a title represents a multi-pack or bundle and return item count."""
     has_bundle_kw = bool(BUNDLE_KEYWORDS_PATTERN.search(text))
-    counts: List[int] = []
+    counts: list[int] = []
     for pattern in BUNDLE_COUNT_PATTERNS:
         for match in pattern.findall(text):
             n = int(match)
@@ -146,7 +157,7 @@ def has_bundle_mismatch(source_raw: str, candidate_raw: str) -> bool:
     return False
 
 
-def has_trap_mismatch(source_raw: str, candidate_raw: str) -> Tuple[bool, str]:
+def has_trap_mismatch(source_raw: str, candidate_raw: str) -> tuple[bool, str]:
     """Reject candidate if it contains trap keywords absent from the source title."""
     src_lower = source_raw.lower()
     cand_lower = candidate_raw.lower()
@@ -158,7 +169,7 @@ def has_trap_mismatch(source_raw: str, candidate_raw: str) -> Tuple[bool, str]:
     return False, ""
 
 
-def resolve_anchor_price(candidates: List[ProductCandidate], current_price: int) -> int:
+def resolve_anchor_price(candidates: list[ProductCandidate], current_price: int) -> int:
     """Use current_price as anchor; fallback to median candidate price when unavailable."""
     if current_price and current_price > 0:
         return current_price
@@ -169,9 +180,9 @@ def resolve_anchor_price(candidates: List[ProductCandidate], current_price: int)
 
 
 def filter_by_anchor_price(
-    candidates: List[ProductCandidate],
+    candidates: list[ProductCandidate],
     current_price: int,
-) -> Tuple[List[ProductCandidate], int]:
+) -> tuple[list[ProductCandidate], int]:
     """Filter out price outliers outside 40%-160% of the anchor price."""
     anchor = resolve_anchor_price(candidates, current_price)
     if anchor <= 0:
@@ -185,13 +196,13 @@ def filter_by_anchor_price(
 
 def match_products_with_telemetry(
     source_title: str,
-    candidates: List[ProductCandidate],
+    candidates: list[ProductCandidate],
     current_price: int = 0,
-) -> Tuple[List[ProductCandidate], int, Dict[str, int]]:
+) -> tuple[list[ProductCandidate], int, dict[str, int]]:
     """
     Run full 4-Layer Deterministic Pipeline and return (matched, anchor_price, filter_stats).
     """
-    stats: Dict[str, int] = {
+    stats: dict[str, int] = {
         "raw": len(candidates),
         "dropped_anchor": 0,
         "dropped_trap": 0,
@@ -210,8 +221,9 @@ def match_products_with_telemetry(
     src_norm = normalize_text(source_title)
     src_specs = extract_specs(source_title)
     src_models = extract_model_codes(source_title)
+    src_variants = extract_variant_suffixes(source_title)
 
-    matched: List[ProductCandidate] = []
+    matched: list[ProductCandidate] = []
 
     for cand in anchor_filtered:
         # Layer 2: Negative Keyword Gate
@@ -231,7 +243,13 @@ def match_products_with_telemetry(
             stats["dropped_spec"] += 1
             continue
 
-        # Layer 3b: Alphanumeric model code check (e.g., r50i vs r50i nc)
+        # Layer 3b: Variant tier suffix check (e.g., R50i vs R50i NC, 15 vs 15 Pro)
+        cand_variants = extract_variant_suffixes(cand.title)
+        if src_variants != cand_variants:
+            stats["dropped_spec"] += 1
+            continue
+
+        # Layer 3c: Alphanumeric model code check (e.g., r50i vs a20i)
         cand_models = extract_model_codes(cand.title)
         model_bonus = 0.0
         if src_models:
@@ -272,9 +290,9 @@ def match_products_with_telemetry(
 
 def match_products_deterministic(
     source_title: str,
-    candidates: List[ProductCandidate],
+    candidates: list[ProductCandidate],
     anchor_price: int = 0,
-) -> List[ProductCandidate]:
+) -> list[ProductCandidate]:
     """Convenience wrapper returning only matched candidates (already anchor-filtered)."""
     matched, _anchor, _stats = match_products_with_telemetry(
         source_title=source_title,

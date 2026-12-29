@@ -3,7 +3,8 @@
 import hashlib
 import json
 import logging
-from typing import Any, Optional
+from typing import Any
+
 from upstash_redis.asyncio import Redis
 
 from config import Settings
@@ -16,7 +17,7 @@ class PriceCache:
 
     def __init__(self, settings: Settings) -> None:
         self.ttl_seconds = settings.cache_ttl_seconds
-        self._client: Optional[Redis] = None
+        self._client: Redis | None = None
         if settings.upstash_redis_rest_url and settings.upstash_redis_rest_token:
             self._client = Redis(
                 url=settings.upstash_redis_rest_url,
@@ -27,10 +28,10 @@ class PriceCache:
     def build_key(query: str, source: str, current_price: int, mode: str) -> str:
         """Build deterministic cache key for a product comparison query."""
         normalized = " ".join(query.lower().strip().split())
-        digest = hashlib.sha256(f"{mode}:{source}:{normalized}:{current_price}".encode("utf-8")).hexdigest()[:24]
+        digest = hashlib.sha256(f"{mode}:{source}:{normalized}:{current_price}".encode()).hexdigest()[:24]
         return f"cekharga:cmp:{digest}"
 
-    async def get(self, key: str) -> Optional[dict[str, Any]]:
+    async def get(self, key: str) -> dict[str, Any] | None:
         """Retrieve cached comparison payload if available."""
         if not self._client:
             return None

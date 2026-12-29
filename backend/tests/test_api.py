@@ -1,8 +1,8 @@
 """FastAPI endpoint tests: auth, CORS regex, partial results, coalescing, health."""
 
-import asyncio
 import sys
 from pathlib import Path
+
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -61,7 +61,7 @@ def test_compare_mock_returns_filter_stats():
 
 def test_partial_results_when_one_connector_times_out(monkeypatch):
     async def failing_shopee(self, query: str, anchor_price: int = 0):
-        raise asyncio.TimeoutError("Shopee timed out")
+        raise TimeoutError("Shopee timed out")
 
     monkeypatch.setattr(main.ShopeeConnector, "search", failing_shopee)
 

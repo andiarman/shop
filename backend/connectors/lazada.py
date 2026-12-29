@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import time
 from urllib.parse import quote_plus
+
 import httpx
 
 from connectors.base import BaseConnector, ProductCandidate

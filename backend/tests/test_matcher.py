@@ -48,7 +48,7 @@ def test_true_positive_unit_equivalence_kg_to_g():
 
 def test_true_positive_unit_equivalence_liter_to_ml():
     """Minyak Goreng 2L cocok dengan Minyak Goreng 2000ml."""
-    cands = [_cand("tp3", "Minyak Goreng Sawit Pouch 2000ml", 35_000)]
+    cands = [_cand("tp3", "Minyak Goreng Sawit Kemasan 2000ml", 35_000)]
     matched, _, _ = match_products_with_telemetry("Minyak Goreng Sawit 2L", cands, 36_000)
     assert len(matched) == 1
 
