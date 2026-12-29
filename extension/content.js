@@ -66,6 +66,7 @@
   let slowTimerId = null;
   let debounceTimerId = null;
   let variantClickTimerId = null;
+  let currentHistoryPoints = [];
   let currentSortMode = "cheapest"; // "cheapest" | "best_selling" | "best_match"
   const activeFilters = {
     official: false,
@@ -369,7 +370,26 @@
           display: flex;
           flex-direction: column;
           gap: 9px;
+          container-type: inline-size;
         }
+        @container (min-width: 480px) {
+          .results-list {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 8px;
+          }
+        }
+        .anomaly-badge {
+          display: inline-block;
+          font-size: 10px;
+          font-weight: 700;
+          padding: 2px 6px;
+          border-radius: 999px;
+          margin-left: 4px;
+        }
+        .anom-cheapest_anomaly { background: #dcfce7; color: #166534; }
+        .anom-fair { background: #e0f2fe; color: #075985; }
+        .anom-overpriced_anomaly { background: #fee2e2; color: #991b1b; }
         .query-box {
           background: #f9fafb;
           border: 1px solid #e5e7eb;
@@ -670,6 +690,7 @@
             <span class="shortcut-hint">(Alt+C)</span>
           </div>
           <div class="header-actions">
+            <button class="icon-btn" id="sidepanel-btn" title="Buka di Brave Side Panel">Side Panel</button>
             <button class="icon-btn" id="copy-btn" title="Salin ringkasan 3 harga termurah">Salin</button>
             <button class="icon-btn" id="watch-toggle-btn" title="Pantau turun harga">Pantau</button>
             <button class="icon-btn" id="refresh-btn" title="Muat ulang perbandingan">Refresh</button>
@@ -725,6 +746,7 @@
     `;
 
     const card = shadow.getElementById("card");
+    const sidepanelBtn = shadow.getElementById("sidepanel-btn");
     const toggleBtn = shadow.getElementById("toggle-btn");
     const refreshBtn = shadow.getElementById("refresh-btn");
     const copyBtn = shadow.getElementById("copy-btn");
@@ -736,6 +758,11 @@
     const quickAllBtn = shadow.getElementById("quick-all-btn");
     const queryInput = shadow.getElementById("query-input");
     const researchBtn = shadow.getElementById("research-btn");
+
+    sidepanelBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      chrome.runtime.sendMessage({ type: "OPEN_SIDE_PANEL" });
+    });
 
     toggleBtn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -867,11 +894,41 @@
     return shadow;
   }
 
+  function renderSvgSparkline(snapshots) {
+    if (!Array.isArray(snapshots) || snapshots.length < 3) return "";
+    const w = 120;
+    const h = 28;
+    const pad = 4;
+    const vals = snapshots.map((s) => Number(s.price || s));
+    const min = Math.min(...vals);
+    const max = Math.max(...vals);
+    const span = max - min || 1;
+
+    const coords = vals.map((v, i) => {
+      const x = pad + (i / (vals.length - 1)) * (w - pad * 2);
+      const y = h - pad - ((v - min) / span) * (h - pad * 2);
+      return { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10, v };
+    });
+
+    const poly = coords.map((c) => `${c.x},${c.y}`).join(" ");
+    const minPt = coords.find((c) => c.v === min);
+    const maxPt = coords.find((c) => c.v === max);
+
+    return `
+      <svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" style="display:block;flex-shrink:0;">
+        <polyline fill="none" stroke="#047857" stroke-width="1.8" points="${poly}" />
+        ${minPt ? `<circle cx="${minPt.x}" cy="${minPt.y}" r="2.8" fill="#16a34a" />` : ""}
+        ${maxPt ? `<circle cx="${maxPt.x}" cy="${maxPt.y}" r="2.8" fill="#dc2626" />` : ""}
+      </svg>
+    `;
+  }
+
   function updatePriceHistoryBadge(shadow) {
     const strip = shadow.getElementById("history-strip");
     if (!currentWidgetState.currentPrice || currentWidgetState.currentPrice <= 0) {
+      currentHistoryPoints = [];
       strip.className = "history-strip";
-      strip.textContent = "";
+      strip.innerHTML = "";
       return;
     }
 
@@ -887,19 +944,31 @@
       },
       (res) => {
         if (chrome.runtime.lastError || !res?.ok) return;
+        const snaps = Array.isArray(res.snapshots) ? res.snapshots : [];
+        currentHistoryPoints = snaps.map((s) => Number(s.price)).filter((p) => p > 0);
+        const sparkSvg = renderSvgSparkline(snaps);
 
+        let labelText = "";
+        let cls = "history-strip";
         if (res.isLowestRecorded) {
-          strip.className = "history-strip visible history-low";
-          strip.textContent = `Harga terendah tercatat (${res.snapshotCount} kunjungan)`;
+          cls = "history-strip visible history-low";
+          labelText = `Harga terendah tercatat (${res.snapshotCount} kunjungan)`;
         } else if (res.diffFromLast < 0) {
-          strip.className = "history-strip visible history-down";
-          strip.textContent = `Turun ${formatRupiah(Math.abs(res.diffFromLast))} dari kunjungan terakhir`;
+          cls = "history-strip visible history-down";
+          labelText = `Turun ${formatRupiah(Math.abs(res.diffFromLast))} dari kunjungan terakhir`;
         } else if (res.diffFromLast > 0) {
-          strip.className = "history-strip visible history-up";
-          strip.textContent = `Naik ${formatRupiah(res.diffFromLast)} dari kunjungan terakhir (waspada diskon palsu)`;
+          cls = "history-strip visible history-up";
+          labelText = `Naik ${formatRupiah(res.diffFromLast)} dari kunjungan terakhir`;
+        } else if (sparkSvg) {
+          cls = "history-strip visible history-low";
+          labelText = `Riwayat ${res.snapshotCount} kunjungan`;
+        }
+
+        strip.className = cls;
+        if (labelText) {
+          strip.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><span>${escapeHtml(labelText)}</span>${sparkSvg}</div>`;
         } else {
-          strip.className = "history-strip";
-          strip.textContent = "";
+          strip.innerHTML = "";
         }
       }
     );
@@ -1336,7 +1405,8 @@
           currentPrice: currentWidgetState.currentPrice,
           preFetchedCandidates,
           pageError,
-          adsFiltered
+          adsFiltered,
+          historyPoints: currentHistoryPoints
         }
       },
       (res) => {
@@ -1358,6 +1428,15 @@
         if (!res.ok) {
           container.innerHTML = `<div class="status-box status-err">${escapeHtml(res.error)}</div>`;
           return;
+        }
+
+        const anomaly = res.data?.meta?.price_anomaly;
+        const metaEl = shadow.getElementById("query-meta");
+        if (metaEl && anomaly && anomaly.label) {
+          const baseMeta = `Asal: TOKOPEDIA • Harga varian aktif: ${
+            currentWidgetState.currentPrice > 0 ? formatRupiah(currentWidgetState.currentPrice) : "Tidak terdeteksi"
+          }`;
+          metaEl.innerHTML = `${escapeHtml(baseMeta)} <span class="anomaly-badge anom-${escapeHtml(anomaly.status)}">${escapeHtml(anomaly.label)}</span>`;
         }
 
         lastApiResponse = res.data;
@@ -1769,29 +1848,54 @@
     }
   });
 
-  const originalPushState = history.pushState;
-  history.pushState = function (...args) {
-    originalPushState.apply(this, args);
-    scheduleEvaluation();
-  };
-
-  const originalReplaceState = history.replaceState;
-  history.replaceState = function (...args) {
-    originalReplaceState.apply(this, args);
-    scheduleEvaluation();
-  };
-
-  window.addEventListener("popstate", scheduleEvaluation);
-
-  const observer = new MutationObserver(() => {
-    if (window.location.href !== lastProcessedUrl) {
+  // Modern Navigation API (2026) with popstate fallback
+  if ("navigation" in window && window.navigation) {
+    window.navigation.addEventListener("navigatesuccess", () => {
       scheduleEvaluation();
+    });
+  } else {
+    window.addEventListener("popstate", scheduleEvaluation);
+    const fallbackObserver = new MutationObserver(() => {
+      if (window.location.href !== lastProcessedUrl) {
+        scheduleEvaluation();
+      }
+    });
+    fallbackObserver.observe(document.documentElement, { childList: true, subtree: true });
+  }
+
+  // Real-time multi-tab sync when location or cache changes in popup/other tabs
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (!msg || msg.type !== "CEKHARGA_SYNC") return;
+    if (msg.event === "LOCATION_CHANGED") {
+      userLocation = String(msg.payload?.userLocation || "").trim();
+      const host = document.getElementById(HOST_ID);
+      if (host?.shadowRoot && lastApiResponse) {
+        renderApiResults(
+          host.shadowRoot.getElementById("live-container"),
+          lastApiResponse,
+          lastFromSessionCache
+        );
+      }
+    } else if (msg.event === "CACHE_CLEARED") {
+      const host = document.getElementById(HOST_ID);
+      if (host?.shadowRoot) {
+        runLiveCompare(host.shadowRoot);
+      }
     }
   });
 
-  observer.observe(document.documentElement, {
-    childList: true,
-    subtree: true
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName === "sync" && changes.userLocation) {
+      userLocation = String(changes.userLocation.newValue || "").trim();
+      const host = document.getElementById(HOST_ID);
+      if (host?.shadowRoot && lastApiResponse) {
+        renderApiResults(
+          host.shadowRoot.getElementById("live-container"),
+          lastApiResponse,
+          lastFromSessionCache
+        );
+      }
+    }
   });
 
   scheduleEvaluation();

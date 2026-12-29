@@ -2,14 +2,18 @@
   "manifest_version": 3,
   "name": "CekHarga ID — Pembanding Harga Marketplace",
   "version": "1.0.0",
-  "description": "Bandingkan harga produk termurah di Tokopedia (TikTok Shop), Shopee, dan Lazada dengan Mode Hybrid (Direct + Cloudflare Edge).",
+  "description": "Bandingkan harga produk termurah di Tokopedia dengan Brave Side Panel, IndexedDB Sparkline, dan Analisis Statistik IQR.",
   "permissions": [
     "storage",
     "tabs",
     "alarms",
     "notifications",
+    "sidePanel",
     "declarativeNetRequestWithHostAccess"
   ],
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
   "host_permissions": [
     "https://*.tokopedia.com/*",
     "https://gql.tokopedia.com/*",

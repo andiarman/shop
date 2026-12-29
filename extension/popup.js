@@ -1,5 +1,9 @@
 // CekHarga ID — Clean Zero-Key Popup Controller (extension/popup.js)
 
+const syncChannel = typeof BroadcastChannel !== "undefined"
+  ? new BroadcastChannel("cekharga_sync_v1")
+  : null;
+
 function formatRupiah(amount) {
   return "Rp" + (Number(amount) || 0).toLocaleString("id-ID");
 }
@@ -85,7 +89,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   saveBtn.addEventListener("click", async () => {
     const userLocation = userLocationInput.value.trim();
     await chrome.storage.sync.set({ userLocation });
-    saveStatus.textContent = "Lokasi tujuan tersimpan.";
+    if (syncChannel) {
+      syncChannel.postMessage({ type: "LOCATION_CHANGED", payload: { userLocation } });
+    }
+    chrome.runtime.sendMessage({ type: "BROADCAST_LOCATION_CHANGED", userLocation });
+    saveStatus.textContent = "Lokasi tujuan tersimpan & disinkronkan.";
     setTimeout(() => {
       saveStatus.textContent = "";
     }, 2500);
@@ -114,33 +122,34 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   });
 
-  exportBtn.addEventListener("click", async () => {
-    const localData = await chrome.storage.local.get(["price_history_v1", "watchlist_v1"]);
-    const syncData = await chrome.storage.sync.get({ userLocation: "" });
-    const backup = {
-      app: "CekHarga ID",
-      version: 1,
-      exportedAt: new Date().toISOString(),
-      settings: {
-        userLocation: syncData.userLocation || ""
-      },
-      watchlist: Array.isArray(localData.watchlist_v1) ? localData.watchlist_v1 : [],
-      priceHistory: Array.isArray(localData.price_history_v1) ? localData.price_history_v1 : []
-    };
+  exportBtn.addEventListener("click", () => {
+    chrome.runtime.sendMessage({ type: "EXPORT_ALL_DATA" }, (res) => {
+      if (!res?.ok) return;
+      const backup = {
+        app: "CekHarga ID",
+        version: 2,
+        exportedAt: new Date().toISOString(),
+        settings: {
+          userLocation: res.userLocation || ""
+        },
+        watchlist: Array.isArray(res.watchlist) ? res.watchlist : [],
+        priceHistory: Array.isArray(res.priceHistory) ? res.priceHistory : []
+      };
 
-    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    const dateTag = new Date().toISOString().slice(0, 10);
-    a.href = url;
-    a.download = `cekharga-backup-${dateTag}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const dateTag = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `cekharga-backup-${dateTag}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
 
-    backupStatus.textContent = `Backup diekspor (${backup.watchlist.length} pantauan, ${backup.priceHistory.length} riwayat).`;
-    setTimeout(() => {
-      backupStatus.textContent = "";
-    }, 3000);
+      backupStatus.textContent = `Backup diekspor (${backup.watchlist.length} pantauan, ${backup.priceHistory.length} riwayat).`;
+      setTimeout(() => {
+        backupStatus.textContent = "";
+      }, 3000);
+    });
   });
 
   importBtn.addEventListener("click", () => {
@@ -159,22 +168,28 @@ document.addEventListener("DOMContentLoaded", async () => {
         return;
       }
 
-      const toStoreLocal = {};
-      if (Array.isArray(parsed.watchlist)) {
-        toStoreLocal.watchlist_v1 = parsed.watchlist.slice(0, 25);
-      }
-      if (Array.isArray(parsed.priceHistory)) {
-        toStoreLocal.price_history_v1 = parsed.priceHistory.slice(0, 500);
-      }
-      await chrome.storage.local.set(toStoreLocal);
-
       if (parsed.settings && typeof parsed.settings.userLocation === "string") {
         await chrome.storage.sync.set({ userLocation: parsed.settings.userLocation });
         userLocationInput.value = parsed.settings.userLocation;
+        chrome.runtime.sendMessage({
+          type: "BROADCAST_LOCATION_CHANGED",
+          userLocation: parsed.settings.userLocation
+        });
       }
 
-      renderWatchlist(toStoreLocal.watchlist_v1 || []);
-      backupStatus.textContent = "Backup berhasil dipulihkan.";
+      chrome.runtime.sendMessage(
+        {
+          type: "IMPORT_ALL_DATA",
+          payload: {
+            watchlist: parsed.watchlist,
+            priceHistory: parsed.priceHistory
+          }
+        },
+        () => {
+          renderWatchlist(Array.isArray(parsed.watchlist) ? parsed.watchlist.slice(0, 25) : []);
+          backupStatus.textContent = "Backup berhasil dipulihkan ke IndexedDB.";
+        }
+      );
     } catch {
       backupStatus.textContent = "Gagal membaca file JSON.";
     } finally {

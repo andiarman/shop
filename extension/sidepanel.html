@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CekHarga ID — Side Panel</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f9fafb;
+      color: #111827;
+      font-size: 13px;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    .header {
+      background: linear-gradient(135deg, #059669, #047857);
+      color: #ffffff;
+      padding: 12px 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    .brand { font-weight: 700; font-size: 15px; }
+    .sub-brand { font-size: 11px; opacity: 0.9; }
+    .content {
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      container-type: inline-size;
+    }
+    .summary-card {
+      background: #ffffff;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .query-title { font-weight: 700; font-size: 13px; color: #111827; word-break: break-word; }
+    .meta-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .meta-text { font-size: 11px; color: #4b5563; }
+    .anomaly-badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+    .anom-cheapest_anomaly { background: #dcfce7; color: #166534; }
+    .anom-fair { background: #e0f2fe; color: #075985; }
+    .anom-overpriced_anomaly { background: #fee2e2; color: #991b1b; }
+    .filter-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+    .chip-toggle {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid #d1d5db;
+      background: #ffffff;
+      color: #374151;
+      cursor: pointer;
+    }
+    .chip-toggle.active { background: #ecfdf5; border-color: #047857; color: #047857; }
+    .sort-toggle {
+      display: flex;
+      flex-wrap: wrap;
+      background: #e5e7eb;
+      border-radius: 8px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .sort-btn {
+      flex: 1;
+      border: none;
+      background: transparent;
+      color: #374151;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 5px 6px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .sort-btn.active { background: #ffffff; color: #047857; }
+    .results-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 8px;
+    }
+    @container (min-width: 520px) {
+      .results-grid {
+        grid-template-columns: 1fr 1fr;
+      }
+    }
+    .result-card {
+      background: #ffffff;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      position: relative;
+      overflow: hidden;
+    }
+    .result-top { display: flex; justify-content: space-between; align-items: center; gap: 4px; flex-wrap: wrap; }
+    .tier-badge { font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 999px; }
+    .tier-official { background: #dcfce7; color: #166534; }
+    .tier-pmpro { background: #ede9fe; color: #5b21b6; }
+    .tier-pm { background: #e0f2fe; color: #075985; }
+    .tier-reg { background: #f3f4f6; color: #4b5563; }
+    .result-link {
+      text-decoration: none;
+      color: #1f2937;
+      font-size: 12px;
+      font-weight: 600;
+      word-break: break-word;
+    }
+    .result-link:hover { color: #047857; }
+    .result-mid { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .price { font-size: 15px; font-weight: 700; color: #047857; }
+    .savings-badge { font-size: 11px; font-weight: 700; background: #dcfce7; color: #15803d; padding: 2px 6px; border-radius: 6px; }
+    .loc-badge { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 5px; }
+    .loc-local { background: #dbeafe; color: #1d4ed8; }
+    .loc-island { background: #e0e7ff; color: #4338ca; }
+    .loc-inter { background: #fef3c7; color: #92400e; }
+    .chip-warn { background: #ffedd5; color: #9a3412; font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 5px; }
+    .chip-perk { background: #dbeafe; color: #1e40af; font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 5px; }
+    .intel-btn {
+      background: #f3f4f6;
+      border: 1px solid #d1d5db;
+      color: #1f2937;
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .intel-panel {
+      display: none;
+      margin-top: 6px;
+      padding: 8px;
+      background: #f9fafb;
+      border: 1px solid #e5e7eb;
+      border-radius: 8px;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 11px;
+    }
+    .intel-panel.open { display: flex; }
+    .empty-state {
+      background: #ffffff;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+      padding: 16px;
+      text-align: center;
+      color: #4b5563;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <div class="brand">CekHarga ID</div>
+      <div class="sub-brand">Brave Side Panel • Deep Comparison</div>
+    </div>
+    <button class="intel-btn" id="refresh-panel-btn">Muat Ulang</button>
+  </div>
+
+  <div class="content">
+    <div class="summary-card" id="summary-card" style="display:none;">
+      <div class="query-title" id="sp-query">-</div>
+      <div class="meta-row">
+        <span class="meta-text" id="sp-anchor">-</span>
+        <span class="anomaly-badge" id="sp-anomaly" style="display:none;"></span>
+      </div>
+      <div id="sp-sparkline" style="display:none;"></div>
+    </div>
+
+    <div class="filter-chips" id="sp-filters">
+      <button class="chip-toggle" data-filter="official">Official</button>
+      <button class="chip-toggle" data-filter="pmPro">PM Pro</button>
+      <button class="chip-toggle" data-filter="plus">PLUS</button>
+      <button class="chip-toggle" data-filter="freeShipping">Bebas Ongkir</button>
+      <button class="chip-toggle" data-filter="highRating">Rating 4.8+</button>
+    </div>
+
+    <div class="sort-toggle" id="sp-sorts">
+      <button class="sort-btn active" data-sort="cheapest">Termurah</button>
+      <button class="sort-btn" data-sort="est_total">Est. Total Termurah</button>
+      <button class="sort-btn" data-sort="best_selling">Terlaris</button>
+      <button class="sort-btn" data-sort="best_match">Paling Cocok</button>
+    </div>
+
+    <div id="sp-results">
+      <div class="empty-state">Buka halaman produk Tokopedia untuk menampilkan perbandingan harga lengkap di Side Panel.</div>
+    </div>
+  </div>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>

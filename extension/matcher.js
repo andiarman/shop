@@ -605,3 +605,68 @@ export function evaluateHiddenRisks(product, detail = null) {
 
   return { warnings, perks, baitVariantNames };
 }
+
+function quantile(sorted, q) {
+  if (sorted.length === 0) return 0;
+  const pos = (sorted.length - 1) * q;
+  const base = Math.floor(pos);
+  const rest = pos - base;
+  if (sorted[base + 1] !== undefined) {
+    return sorted[base] + rest * (sorted[base + 1] - sorted[base]);
+  }
+  return sorted[base];
+}
+
+/**
+ * Statistical Price Anomaly Detector (IQR & Z-Score) combining history + market candidates.
+ */
+export function detectPriceAnomaly(currentPrice, historyPoints = [], candidatePrices = []) {
+  const numericCurrent = Number(currentPrice) || 0;
+  const pool = [...historyPoints, ...candidatePrices]
+    .map((p) => Number(p) || 0)
+    .filter((p) => p > 0)
+    .sort((a, b) => a - b);
+
+  if (numericCurrent <= 0 || pool.length < 3) {
+    return {
+      status: "fair",
+      label: "Data Terbatas",
+      q1: numericCurrent,
+      median: numericCurrent,
+      q3: numericCurrent,
+      iqr: 0,
+      zScore: 0
+    };
+  }
+
+  const q1 = quantile(pool, 0.25);
+  const median = quantile(pool, 0.5);
+  const q3 = quantile(pool, 0.75);
+  const iqr = q3 - q1;
+
+  const mean = pool.reduce((s, v) => s + v, 0) / pool.length;
+  const variance = pool.reduce((s, v) => s + (v - mean) ** 2, 0) / pool.length;
+  const stdDev = Math.sqrt(variance);
+  const zScore = stdDev > 0 ? Math.round(((numericCurrent - mean) / stdDev) * 100) / 100 : 0;
+
+  let status = "fair";
+  let label = "Harga Wajar Pasar";
+
+  if (numericCurrent < q1 - 0.5 * iqr || (iqr === 0 && numericCurrent < median * 0.9)) {
+    status = "cheapest_anomaly";
+    label = "Anomali Termurah";
+  } else if (numericCurrent > q3 + 0.5 * iqr || (iqr === 0 && numericCurrent > median * 1.15)) {
+    status = "overpriced_anomaly";
+    label = "Kemahalan / Promo Semu";
+  }
+
+  return {
+    status,
+    label,
+    q1: Math.round(q1),
+    median: Math.round(median),
+    q3: Math.round(q3),
+    iqr: Math.round(iqr),
+    zScore
+  };
+}
