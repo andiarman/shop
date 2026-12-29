@@ -6,7 +6,12 @@ import {
   fetchTokopediaReviews,
   searchTokopedia
 } from "./fetcher.js";
-import { analyzeProductTrust, evaluateHiddenRisks, matchProductsWithTelemetry } from "./matcher.js";
+import {
+  analyzeProductTrust,
+  evaluateHiddenRisks,
+  matchProductsWithTelemetry,
+  relaxSearchQuery
+} from "./matcher.js";
 
 const EDGE_WORKER_URL = "https://cekharga-id-edge.workers.dev";
 const GITHUB_REPO = "andiarman/shop";
@@ -224,11 +229,41 @@ async function executeTokopediaCompare(query, source, currentPrice, cacheKey, pr
     };
   }
 
-  const { results, anchorPrice, filter_stats } = matchProductsWithTelemetry(
+  let { results, anchorPrice, filter_stats } = matchProductsWithTelemetry(
     query,
     rawCandidates,
     Number(currentPrice) || 0
   );
+
+  let relaxedQuery = null;
+
+  // Auto-Relaxation Query: max 1 retry if 0 products passed and no circuit/backoff error
+  if (results.length === 0) {
+    const candidateRelaxed = relaxSearchQuery(query);
+    if (candidateRelaxed && candidateRelaxed.toLowerCase() !== query.toLowerCase()) {
+      try {
+        const relaxedCandidates = await searchTokopedia(candidateRelaxed);
+        await recordCircuitOutcome("tokopedia", true);
+        if (relaxedCandidates.length > 0) {
+          const relaxedMatch = matchProductsWithTelemetry(
+            candidateRelaxed,
+            relaxedCandidates,
+            Number(currentPrice) || 0
+          );
+          if (relaxedMatch.results.length > 0) {
+            results = relaxedMatch.results;
+            anchorPrice = relaxedMatch.anchorPrice;
+            filter_stats = relaxedMatch.filter_stats;
+            rawCandidates = relaxedCandidates;
+            relaxedQuery = candidateRelaxed;
+          }
+        }
+      } catch (err) {
+        const reason = err?.message || "";
+        await recordCircuitOutcome("tokopedia", false, reason);
+      }
+    }
+  }
 
   if (results.length === 0) {
     return {
@@ -255,6 +290,7 @@ async function executeTokopediaCompare(query, source, currentPrice, cacheKey, pr
       total_candidates: rawCandidates.length,
       after_match: enrichedResults.length,
       elapsed_ms: Date.now() - started,
+      relaxed_query: relaxedQuery,
       filter_stats
     }
   };

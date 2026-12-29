@@ -340,6 +340,37 @@ export function matchProductsWithTelemetry(sourceTitle, candidates, currentPrice
   return { results: matched, anchorPrice, filter_stats: stats };
 }
 
+const COLOR_VARIANT_WORDS = new Set([
+  "hitam", "putih", "biru", "merah", "hijau", "kuning", "abu", "silver", "gold",
+  "pink", "ungu", "bening", "transparan", "black", "white", "blue", "red",
+  "grey", "gray", "green", "matte", "glossy"
+]);
+
+/**
+ * Relax overly specific query when initial search returns 0 matches:
+ * 1) Strip color/finish words
+ * 2) Trim 1-2 trailing non-spec/non-model words while keeping >= 2 core words
+ */
+export function relaxSearchQuery(cleanedQuery) {
+  const words = String(cleanedQuery || "").trim().split(/\s+/).filter(Boolean);
+  if (words.length <= 2) return words.join(" ");
+
+  const withoutColors = words.filter((w) => !COLOR_VARIANT_WORDS.has(w.toLowerCase()));
+  let relaxed = withoutColors.length >= 2 ? withoutColors : [...words];
+
+  let trimmedCount = 0;
+  while (relaxed.length > 3 && trimmedCount < 2) {
+    const last = relaxed[relaxed.length - 1];
+    const isModel = extractModelCodes(last).size > 0;
+    const isSpec = extractSpecs(last).size > 0;
+    if (isModel || isSpec) break;
+    relaxed.pop();
+    trimmedCount += 1;
+  }
+
+  return relaxed.join(" ");
+}
+
 export const RED_FLAG_KEYWORDS = [
   "rusak", "palsu", "kw", "beda", "salah kirim", "retur",
   "pecah", "tidak sesuai", "lama", "batal", "kosong"

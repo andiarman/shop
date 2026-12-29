@@ -16,6 +16,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   const updateText = document.getElementById("update-text");
   const updateLink = document.getElementById("update-link");
   const watchlistList = document.getElementById("watchlist-list");
+  const exportBtn = document.getElementById("export-btn");
+  const importBtn = document.getElementById("import-btn");
+  const importFileInput = document.getElementById("import-file-input");
+  const backupStatus = document.getElementById("backup-status");
 
   const manifest = chrome.runtime.getManifest();
   versionEl.textContent = `v${manifest.version}`;
@@ -108,5 +112,76 @@ document.addEventListener("DOMContentLoaded", async () => {
         actionStatus.textContent = "";
       }, 2500);
     });
+  });
+
+  exportBtn.addEventListener("click", async () => {
+    const localData = await chrome.storage.local.get(["price_history_v1", "watchlist_v1"]);
+    const syncData = await chrome.storage.sync.get({ userLocation: "" });
+    const backup = {
+      app: "CekHarga ID",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      settings: {
+        userLocation: syncData.userLocation || ""
+      },
+      watchlist: Array.isArray(localData.watchlist_v1) ? localData.watchlist_v1 : [],
+      priceHistory: Array.isArray(localData.price_history_v1) ? localData.price_history_v1 : []
+    };
+
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const dateTag = new Date().toISOString().slice(0, 10);
+    a.href = url;
+    a.download = `cekharga-backup-${dateTag}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+
+    backupStatus.textContent = `Backup diekspor (${backup.watchlist.length} pantauan, ${backup.priceHistory.length} riwayat).`;
+    setTimeout(() => {
+      backupStatus.textContent = "";
+    }, 3000);
+  });
+
+  importBtn.addEventListener("click", () => {
+    importFileInput.click();
+  });
+
+  importFileInput.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object" || (!Array.isArray(parsed.watchlist) && !Array.isArray(parsed.priceHistory))) {
+        backupStatus.textContent = "Format file backup tidak valid.";
+        return;
+      }
+
+      const toStoreLocal = {};
+      if (Array.isArray(parsed.watchlist)) {
+        toStoreLocal.watchlist_v1 = parsed.watchlist.slice(0, 25);
+      }
+      if (Array.isArray(parsed.priceHistory)) {
+        toStoreLocal.price_history_v1 = parsed.priceHistory.slice(0, 500);
+      }
+      await chrome.storage.local.set(toStoreLocal);
+
+      if (parsed.settings && typeof parsed.settings.userLocation === "string") {
+        await chrome.storage.sync.set({ userLocation: parsed.settings.userLocation });
+        userLocationInput.value = parsed.settings.userLocation;
+      }
+
+      renderWatchlist(toStoreLocal.watchlist_v1 || []);
+      backupStatus.textContent = "Backup berhasil dipulihkan.";
+    } catch {
+      backupStatus.textContent = "Gagal membaca file JSON.";
+    } finally {
+      importFileInput.value = "";
+      setTimeout(() => {
+        backupStatus.textContent = "";
+      }, 3000);
+    }
   });
 });

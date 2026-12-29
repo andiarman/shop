@@ -703,6 +703,7 @@
             <div class="section-label">Hasil Tokopedia</div>
             <div class="sort-toggle">
               <button class="sort-btn active" data-sort="cheapest">Termurah</button>
+              <button class="sort-btn" data-sort="est_total">Est. Total Termurah</button>
               <button class="sort-btn" data-sort="best_selling">Terlaris</button>
               <button class="sort-btn" data-sort="best_match">Paling Cocok</button>
             </div>
@@ -1391,8 +1392,42 @@
     });
   }
 
+  function estimateShippingCost(shopLocation, targetUserLocation, weightGrams, hasBebasOngkir) {
+    if (hasBebasOngkir) {
+      return { cost: 0, label: "Est. Ongkir Rp0 (Bebas Ongkir)", needsLocation: false };
+    }
+    if (!targetUserLocation) {
+      return { cost: 0, label: "Isi kota di popup untuk estimasi ongkir", needsLocation: true };
+    }
+
+    const kg = Math.max(1, Math.ceil((Number(weightGrams) || 500) / 1000));
+    const userTokens = targetUserLocation.toLowerCase().split(/[,.\s]+/).filter((t) => t.length >= 3);
+    const shopLow = String(shopLocation || "").toLowerCase();
+
+    if (shopLow && userTokens.some((tok) => shopLow.includes(tok))) {
+      return { cost: 9000 * kg, label: `ongkir ~${formatRupiah(9000 * kg)}`, needsLocation: false };
+    }
+
+    const userIsland = detectIsland(targetUserLocation);
+    const shopIsland = detectIsland(shopLocation);
+
+    if (userIsland && shopIsland && userIsland === shopIsland) {
+      return { cost: 15000 * kg, label: `ongkir ~${formatRupiah(15000 * kg)}`, needsLocation: false };
+    }
+    if (userIsland === "maluku_papua" || shopIsland === "maluku_papua") {
+      return { cost: 55000 * kg, label: `ongkir ~${formatRupiah(55000 * kg)}`, needsLocation: false };
+    }
+    return { cost: 32000 * kg, label: `ongkir ~${formatRupiah(32000 * kg)}`, needsLocation: false };
+  }
+
   function renderApiResults(container, data, fromSessionCache) {
     const parts = [];
+    if (data.meta?.relaxed_query) {
+      parts.push(
+        `<div class="query-meta" style="color:#047857;">Pencarian diperluas otomatis ke: <b>${escapeHtml(data.meta.relaxed_query)}</b></div>`
+      );
+    }
+
     let results = Array.isArray(data.results) ? [...data.results] : [];
 
     if (activeFilters.official) results = results.filter((i) => i.is_official);
@@ -1407,7 +1442,19 @@
       return;
     }
 
-    if (currentSortMode === "best_selling") {
+    results = results.map((item) => {
+      const ship = estimateShippingCost(
+        item.shop_location,
+        userLocation,
+        item.weightGrams,
+        item.is_free_shipping
+      );
+      return { ...item, _shipping: ship, _estTotal: item.price + ship.cost };
+    });
+
+    if (currentSortMode === "est_total") {
+      results.sort((a, b) => a._estTotal - b._estTotal || a.price - b.price);
+    } else if (currentSortMode === "best_selling") {
       results.sort((a, b) => (Number(b.sold_count) || 0) - (Number(a.sold_count) || 0) || a.price - b.price);
     } else if (currentSortMode === "best_match") {
       results.sort((a, b) => {
@@ -1443,6 +1490,9 @@
       const riskChipsHtml = renderRiskChipsHtml(item.hiddenRisks);
       const locBadge = getLocationBadge(item.shop_location);
       const shopMeta = item.shop_location ? `${item.shop_name} • ${item.shop_location}` : item.shop_name;
+      const shippingLine = item._shipping.needsLocation
+        ? `<div class="shop-meta" style="font-style:italic;">${escapeHtml(item._shipping.label)}</div>`
+        : `<div class="shop-meta">Est. total: <b>${formatRupiah(item._estTotal)}</b> (${escapeHtml(item._shipping.label)})</div>`;
 
       return `
         <div class="result-card" data-card-idx="${idx}">
@@ -1459,6 +1509,7 @@
             <span class="price">${formatRupiah(item.price)}${escapeHtml(discount)}</span>
             ${diffBadge}
           </div>
+          ${shippingLine}
           ${riskChipsHtml}
           <div class="shop-row">
             <span class="shop-meta">${escapeHtml(shopMeta)}</span>

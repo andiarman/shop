@@ -213,6 +213,16 @@
   </div>
 
   <div class="card">
+    <div class="card-title">Backup Data Lokal</div>
+    <div class="row">
+      <button class="btn btn-secondary" id="export-btn">Export JSON</button>
+      <button class="btn btn-secondary" id="import-btn">Import JSON</button>
+      <input type="file" id="import-file-input" accept="application/json,.json" style="display:none;" />
+    </div>
+    <div class="status" id="backup-status"></div>
+  </div>
+
+  <div class="card">
     <div class="row">
       <button class="btn btn-secondary" id="check-update-btn">Cek Update GitHub</button>
       <button class="btn btn-secondary" id="clear-cache-btn">Hapus Cache</button>

@@ -1,0 +1,75 @@
+name: Tokopedia API Health Monitor
+
+on:
+  schedule:
+    - cron: "0 1 * * 1,4"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  check-api:
+    name: Monitor SearchProductV5Query Availability
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Tokopedia API Check
+        id: api_check
+        run: node scripts/check-tokopedia-api.mjs
+
+      - name: Open Alert Issue on Failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = "[API Alert] Tokopedia GraphQL Search Schema/Access Changed";
+            const { owner, repo } = context.repo;
+
+            const existing = await github.rest.issues.listForRepo({
+              owner,
+              repo,
+              state: "open",
+              per_page: 30
+            });
+
+            const alreadyOpen = existing.data.some((issue) => issue.title === title);
+            if (alreadyOpen) {
+              console.log("Open alert issue already exists; skipping duplicate.");
+              return;
+            }
+
+            try {
+              await github.rest.issues.createLabel({
+                owner,
+                repo,
+                name: "api-alert",
+                color: "d93f0b",
+                description: "Automated Tokopedia GraphQL health check failure"
+              });
+            } catch {
+              // Label already exists
+            }
+
+            await github.rest.issues.create({
+              owner,
+              repo,
+              title,
+              labels: ["api-alert"],
+              body: [
+                "### Automated Tokopedia GraphQL Health Check Failed",
+                "",
+                `- **Workflow:** \`${context.workflow}\``,
+                `- **Run URL:** ${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+                "",
+                "Skrip `scripts/check-tokopedia-api.mjs` gagal memvalidasi respons `SearchProductV5Query`. Silakan periksa log run untuk detail error (HTTP status atau perubahan skema JSON)."
+              ].join("\n")
+            });
