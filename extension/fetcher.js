@@ -93,8 +93,8 @@ export function mapSearchV5Products(products) {
         price,
         original_price: originalPrice,
         discount_percent: Number(p.price?.discountPercentage) || 0,
-        rating: parseFloat(p.ratingAverage || p.rating || "0") || 0,
-        review_count: Number(p.countReview) || 0,
+        rating: parseFloat(p.rating || "0") || 0,
+        review_count: 0,
         sold_text: soldText,
         sold_count: parseSoldCount(soldText),
         is_plus: isPlus,
@@ -115,7 +115,7 @@ export function mapSearchV5Products(products) {
         is_official: tier >= 3,
         is_pm_pro: tier === 2,
         url: String(p.url || "").trim(),
-        image_url: String(p.imageUrl || "").trim()
+        image_url: String(p.mediaURL?.image || p.imageUrl || "").trim()
       };
     })
     .filter((item) => item.title && item.price > 0 && item.url);
@@ -133,9 +133,10 @@ export async function searchTokopedia(query) {
             id
             name
             url
-            imageUrl
-            ratingAverage
-            countReview
+            rating
+            mediaURL {
+              image
+            }
             price {
               text
               number

@@ -96,7 +96,10 @@ async function edgeFetchTokopedia(query) {
             id
             name
             url
-            imageUrl
+            rating
+            mediaURL {
+              image
+            }
             price {
               text
               number
@@ -156,7 +159,7 @@ async function edgeFetchTokopedia(query) {
       shop_location: String(p.shop?.city || "").trim(),
       is_official: tier >= 3,
       url: String(p.url || "").trim(),
-      image_url: String(p.imageUrl || "").trim()
+      image_url: String(p.mediaURL?.image || "").trim()
     };
   }).filter((i) => i.title && i.price > 0 && i.url);
 }

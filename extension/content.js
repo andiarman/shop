@@ -1006,7 +1006,8 @@
         searchProductV5(params: $params) {
           data {
             products {
-              id name url imageUrl ratingAverage countReview
+              id name url rating
+              mediaURL { image }
               price { text number original discountPercentage }
               shop { name city tier }
               labelGroups { position title type }
@@ -1071,8 +1072,8 @@
         price,
         original_price: orig,
         discount_percent: Number(p.price?.discountPercentage) || 0,
-        rating: parseFloat(p.ratingAverage || "0") || 0,
-        review_count: Number(p.countReview) || 0,
+        rating: parseFloat(p.rating || "0") || 0,
+        review_count: 0,
         sold_text: soldText,
         sold_count: parseSoldCount(soldText),
         is_plus: isPlus,
@@ -1093,7 +1094,7 @@
         is_official: tier >= 3,
         is_pm_pro: tier === 2,
         url: String(p.url || "").trim(),
-        image_url: String(p.imageUrl || "").trim()
+        image_url: String(p.mediaURL?.image || "").trim()
       };
     }).filter((item) => item.title && item.price > 0 && item.url);
 
