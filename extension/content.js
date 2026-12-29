@@ -555,9 +555,8 @@
         }
         .inline-bar {
           container-type: inline-size;
-          background: #FFFFFF;
-          border: 1px solid #E6E9F0;
-          border-left: 4px solid #00AA5B;
+          background: #F6FFFA;
+          border: 1px solid #B8EBD0;
           border-radius: 10px;
           padding: 10px 12px;
           display: flex;
