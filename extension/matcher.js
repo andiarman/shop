@@ -335,6 +335,7 @@ export function matchProductsWithTelemetry(sourceTitle, candidates, currentPrice
 
   matched.sort((a, b) => a.price - b.price);
   stats.passed = matched.length;
+  console.log("[CekHarga ID] filter_stats:", stats, { query: sourceTitle, anchorPrice });
 
   return { results: matched, anchorPrice, filter_stats: stats };
 }

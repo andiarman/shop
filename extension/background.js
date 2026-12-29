@@ -1,7 +1,7 @@
-// CekHarga ID — Hybrid MV3 Service Worker (extension/background.js)
-// Tier 1 (Direct Session) + Tier 2 (Cloudflare Edge Fallback) + chrome.storage.session Circuit Breaker
+// CekHarga ID — Tokopedia-Only MV3 Service Worker (extension/background.js)
+// Direct Tokopedia SearchProductV5Query + Pure JS 4-Layer Matcher + Session Cache + Watchlist
 
-import { searchLazada, searchShopee, searchTokopedia } from "./fetcher.js";
+import { searchTokopedia } from "./fetcher.js";
 import { matchProductsWithTelemetry } from "./matcher.js";
 
 const EDGE_WORKER_URL = "https://cekharga-id-edge.workers.dev";
@@ -133,133 +133,65 @@ async function setSessionCache(key, data) {
 }
 
 /**
- * Tier 2 fallback: query Cloudflare Edge Worker for marketplaces that failed Tier 1.
+ * Tokopedia-Only Execution: searchTokopedia -> 4-Layer Deterministic Matcher.
+ * Returns specific error reasons (HTTP 403, Timeout, JSON kosong, 0 produk lolos filter).
  */
-async function fetchFromEdgeFallback(query, source, currentPrice, targetMarketplaces) {
-  if (!EDGE_WORKER_URL || targetMarketplaces.length === 0) {
-    return { ok: false, results: [], failed: targetMarketplaces };
-  }
-
-  const params = new URLSearchParams({
-    q: query,
-    source,
-    current_price: String(Math.max(0, Math.round(Number(currentPrice) || 0))),
-    marketplaces: targetMarketplaces.join(",")
-  });
-
-  const controller = new AbortController();
-  const timerId = setTimeout(() => controller.abort(), 9000);
-
-  try {
-    const res = await fetch(`${EDGE_WORKER_URL}/compare?${params.toString()}`, {
-      method: "GET",
-      headers: { "Accept": "application/json" },
-      signal: controller.signal
-    });
-    clearTimeout(timerId);
-    if (!res.ok) {
-      return { ok: false, results: [], failed: targetMarketplaces };
-    }
-    const payload = await res.json();
-    return {
-      ok: true,
-      results: Array.isArray(payload?.results) ? payload.results : [],
-      failed: Array.isArray(payload?.failed_sources) ? payload.failed_sources : []
-    };
-  } catch {
-    clearTimeout(timerId);
-    return { ok: false, results: [], failed: targetMarketplaces };
-  }
-}
-
-/**
- * Hybrid Execution: Tier 1 Direct Session -> Tier 2 Cloudflare Edge Fallback -> 4-Layer Matcher.
- */
-async function executeHybridCompare(query, source, currentPrice, cacheKey) {
+async function executeTokopediaCompare(query, source, currentPrice, cacheKey, preFetchedCandidates = null) {
   const started = Date.now();
-  const circuitMap = await loadCircuitMap();
+  let rawCandidates = Array.isArray(preFetchedCandidates) ? preFetchedCandidates : [];
 
-  const fetchers = [
-    { marketplace: "tokopedia", fn: searchTokopedia },
-    { marketplace: "shopee", fn: searchShopee },
-    { marketplace: "lazada", fn: searchLazada }
-  ];
-
-  const tier1Targets = [];
-  const edgeFallbackTargets = [];
-
-  for (const item of fetchers) {
-    if (isCircuitAllowed(circuitMap[item.marketplace])) {
-      tier1Targets.push(item);
-    } else {
-      edgeFallbackTargets.push(item.marketplace);
+  if (rawCandidates.length === 0) {
+    try {
+      rawCandidates = await searchTokopedia(query);
+      await recordCircuitOutcome("tokopedia", true);
+    } catch (err) {
+      await recordCircuitOutcome("tokopedia", false);
+      const reason = err?.message || "Gagal mengambil data Tokopedia";
+      return {
+        ok: false,
+        error: `Tokopedia gagal: ${reason}`
+      };
     }
   }
 
-  const settled = await Promise.allSettled(
-    tier1Targets.map((item) => item.fn(query))
-  );
-
-  const rawCandidates = [];
-  for (let i = 0; i < tier1Targets.length; i += 1) {
-    const mp = tier1Targets[i].marketplace;
-    const outcome = settled[i];
-    if (outcome.status === "fulfilled" && Array.isArray(outcome.value)) {
-      await recordCircuitOutcome(mp, true);
-      rawCandidates.push(...outcome.value);
-    } else {
-      await recordCircuitOutcome(mp, false);
-      edgeFallbackTargets.push(mp);
-    }
+  if (rawCandidates.length === 0) {
+    return {
+      ok: false,
+      error: "JSON kosong (0 produk dari Tokopedia)"
+    };
   }
 
-  let failedSources = [];
-  const preMatchedFromEdge = [];
-
-  if (edgeFallbackTargets.length > 0) {
-    const edgeRes = await fetchFromEdgeFallback(query, source, currentPrice, edgeFallbackTargets);
-    if (edgeRes.ok) {
-      preMatchedFromEdge.push(...edgeRes.results);
-      failedSources = edgeRes.failed;
-    } else {
-      failedSources = edgeFallbackTargets;
-    }
-  }
-
-  const tier1Matched = matchProductsWithTelemetry(
+  const { results, anchorPrice, filter_stats } = matchProductsWithTelemetry(
     query,
     rawCandidates,
     Number(currentPrice) || 0
   );
 
-  // Merge Tier 1 matched + Tier 2 Edge results, deduplicating by id
-  const mergedMap = new Map();
-  for (const item of [...tier1Matched.results, ...preMatchedFromEdge]) {
-    if (!mergedMap.has(item.id)) {
-      mergedMap.set(item.id, item);
-    }
+  if (results.length === 0) {
+    return {
+      ok: false,
+      error: `0 produk lolos filter (dari ${rawCandidates.length} kandidat • Anchor: ${filter_stats.dropped_anchor}, Trap: ${filter_stats.dropped_trap}, Spec: ${filter_stats.dropped_spec}, Fuzzy: ${filter_stats.dropped_fuzzy})`,
+      filter_stats
+    };
   }
-  const mergedResults = Array.from(mergedMap.values()).sort((a, b) => a.price - b.price);
 
   const data = {
     query,
-    source,
-    anchor_price: tier1Matched.anchorPrice || Number(currentPrice) || 0,
+    source: source || "tokopedia",
+    anchor_price: anchorPrice,
     cached: false,
-    partial: failedSources.length > 0,
-    failed_sources: failedSources,
-    results: mergedResults,
+    partial: false,
+    failed_sources: [],
+    results,
     meta: {
-      total_candidates: rawCandidates.length + preMatchedFromEdge.length,
-      after_match: mergedResults.length,
+      total_candidates: rawCandidates.length,
+      after_match: results.length,
       elapsed_ms: Date.now() - started,
-      filter_stats: tier1Matched.filter_stats
+      filter_stats
     }
   };
 
-  if (!data.partial && data.results.length > 0) {
-    await setSessionCache(cacheKey, data);
-  }
+  await setSessionCache(cacheKey, data);
 
   return {
     ok: true,
@@ -268,7 +200,7 @@ async function executeHybridCompare(query, source, currentPrice, cacheKey) {
   };
 }
 
-async function handleComparePrices({ query, source, currentPrice }, bypassSessionCache = false) {
+async function handleComparePrices({ query, source, currentPrice, preFetchedCandidates }, bypassSessionCache = false) {
   const cleanQuery = String(query || "").trim();
   if (cleanQuery.length < 2) {
     return {
@@ -277,7 +209,7 @@ async function handleComparePrices({ query, source, currentPrice }, bypassSessio
     };
   }
 
-  const cacheKey = makeCacheKey(source, cleanQuery, currentPrice);
+  const cacheKey = makeCacheKey(source || "tokopedia", cleanQuery, currentPrice);
   if (!bypassSessionCache) {
     const cachedData = await getSessionCache(cacheKey);
     if (cachedData) {
@@ -293,7 +225,7 @@ async function handleComparePrices({ query, source, currentPrice }, bypassSessio
     return await inFlightRequests.get(cacheKey);
   }
 
-  const promise = executeHybridCompare(cleanQuery, source, currentPrice, cacheKey)
+  const promise = executeTokopediaCompare(cleanQuery, source, currentPrice, cacheKey, preFetchedCandidates)
     .finally(() => {
       inFlightRequests.delete(cacheKey);
     });

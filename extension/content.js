@@ -213,14 +213,18 @@
         /\b(bisa cod|bayar di tempat|cod|termurah|promo|diskon|flash sale|best seller|terlaris|ready stock|siap kirim|free ongkir|gratis ongkir|original 100%|100% original|ori|garansi resmi|murah meriah|cuci gudang|special price|harga grosir)\b/gi,
         " "
       )
+      .replace(
+        /\b(untuk|kompatibel|compatible|cocok|buat|dengan|yang|dan|atau|all|size|ukuran|warna)\b/gi,
+        " "
+      )
       .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}★☆✔✓✅🔥⚡💥✨🎁🛒📦]/gu, " ")
-      .replace(/[|/\\~•·]+/g, " ")
+      .replace(/[|/\\~•·,]+/g, " ")
       .replace(/\s+/g, " ")
       .trim();
 
     const words = cleaned.split(" ").filter(Boolean);
-    if (words.length > 12) {
-      cleaned = words.slice(0, 12).join(" ");
+    if (words.length > 6) {
+      cleaned = words.slice(0, 6).join(" ");
     }
     return cleaned;
   }
@@ -309,6 +313,7 @@
         .card {
           width: 368px;
           max-height: 560px;
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
           background: #ffffff;
           color: #111827;
           border: 1px solid #e5e7eb;
@@ -679,10 +684,7 @@
           <div class="quick-mode">
             <div class="section-label">Mode Cepat (Tab Browser User)</div>
             <div class="btn-row">
-              <button class="btn btn-primary" id="quick-all-btn">Buka 3 Termurah</button>
-              <button class="btn" data-mp="tokopedia">Tokopedia</button>
-              <button class="btn" data-mp="shopee">Shopee</button>
-              <button class="btn" data-mp="lazada">Lazada</button>
+              <button class="btn btn-primary" id="quick-all-btn">Buka Pencarian Termurah Tokopedia</button>
             </div>
           </div>
 
@@ -821,21 +823,8 @@
         type: "OPEN_QUICK_COMPARE",
         payload: {
           query: currentWidgetState.cleanedTitle,
-          marketplaces: ["tokopedia", "shopee", "lazada"]
+          marketplaces: ["tokopedia"]
         }
-      });
-    });
-
-    shadow.querySelectorAll("button[data-mp]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const mp = btn.getAttribute("data-mp");
-        chrome.runtime.sendMessage({
-          type: "OPEN_QUICK_COMPARE",
-          payload: {
-            query: currentWidgetState.cleanedTitle,
-            marketplaces: [mp]
-          }
-        });
       });
     });
 
@@ -914,7 +903,98 @@
     );
   }
 
-  function runLiveCompare(shadow) {
+  async function fetchTokopediaFromPageContext(query) {
+    if (currentWidgetState.marketplace !== "tokopedia") return null;
+
+    const gqlQuery = `
+      query SearchProductV5Query($params: String!) {
+        searchProductV5(params: $params) {
+          data {
+            products {
+              id
+              name
+              url
+              imageUrl
+              price {
+                text
+                number
+                original
+                discountPercentage
+              }
+              shop {
+                name
+                city
+                tier
+              }
+            }
+          }
+        }
+      }
+    `;
+
+    const params = new URLSearchParams({
+      device: "desktop",
+      l_name: "sre",
+      ob: "3",
+      page: "1",
+      q: query,
+      rows: "15",
+      safe_search: "false",
+      source: "search",
+      st: "product",
+      start: "0"
+    }).toString();
+
+    const controller = new AbortController();
+    const timerId = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch("https://gql.tokopedia.com/graphql/SearchProductV5Query", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "x-source": "tokopedia-lite"
+        },
+        body: JSON.stringify([{
+          operationName: "SearchProductV5Query",
+          variables: { params },
+          query: gqlQuery
+        }]),
+        signal: controller.signal
+      });
+      if (!res.ok) return null;
+      const payload = await res.json();
+      const root = Array.isArray(payload) ? payload[0] : payload;
+      const products = root?.data?.searchProductV5?.data?.products;
+      if (!Array.isArray(products) || products.length === 0) return null;
+
+      return products.slice(0, 15).map((p) => {
+        const price = parseIdrPrice(p.price?.number ?? p.price?.text ?? p.price);
+        const orig = parseIdrPrice(p.price?.original) || price;
+        const tier = Number(p.shop?.tier || 0);
+        return {
+          id: `tokped_${p.id}`,
+          marketplace: "tokopedia",
+          title: String(p.name || "").trim(),
+          price,
+          original_price: orig,
+          discount_percent: Number(p.price?.discountPercentage) || 0,
+          shop_name: String(p.shop?.name || "Tokopedia Seller").trim(),
+          shop_location: String(p.shop?.city || "").trim(),
+          is_official: tier >= 3,
+          url: String(p.url || "").trim(),
+          image_url: String(p.imageUrl || "").trim()
+        };
+      }).filter((item) => item.title && item.price > 0 && item.url);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timerId);
+    }
+  }
+
+  async function runLiveCompare(shadow) {
     const container = shadow.getElementById("live-container");
     if (!currentWidgetState.cleanedTitle) {
       container.innerHTML = `<div class="status-box status-err">Judul produk tidak terbaca. Ketik kata kunci manual di atas atau gunakan Mode Cepat.</div>`;
@@ -923,13 +1003,15 @@
 
     if (slowTimerId) clearTimeout(slowTimerId);
 
-    container.innerHTML = `<div class="status-box" id="loading-msg">Mencari harga termurah...</div>`;
+    container.innerHTML = `<div class="status-box" id="loading-msg">Mencari harga termurah Tokopedia...</div>`;
     slowTimerId = setTimeout(() => {
       const msgEl = shadow.getElementById("loading-msg");
       if (msgEl) {
-        msgEl.textContent = "Mengambil data dari marketplace...";
+        msgEl.textContent = "Mengambil data dari Tokopedia...";
       }
     }, LOADING_SLOW_THRESHOLD_MS);
+
+    const preFetchedCandidates = await fetchTokopediaFromPageContext(currentWidgetState.cleanedTitle);
 
     chrome.runtime.sendMessage(
       {
@@ -937,7 +1019,8 @@
         payload: {
           query: currentWidgetState.cleanedTitle,
           source: currentWidgetState.marketplace,
-          currentPrice: currentWidgetState.currentPrice
+          currentPrice: currentWidgetState.currentPrice,
+          preFetchedCandidates
         }
       },
       (res) => {

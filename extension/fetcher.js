@@ -25,6 +25,11 @@ async function fetchWithTimeout(url, options = {}) {
       throw new Error(`HTTP ${response.status}`);
     }
     return await response.json();
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error("Timeout (8s)");
+    }
+    throw err;
   } finally {
     clearTimeout(timerId);
   }
@@ -77,7 +82,8 @@ export async function searchTokopedia(query) {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "Accept": "application/json"
+      "Accept": "application/json",
+      "x-source": "tokopedia-lite"
     },
     body: JSON.stringify([
       {
@@ -91,7 +97,10 @@ export async function searchTokopedia(query) {
   const root = Array.isArray(payload) ? payload[0] : payload;
   const products = root?.data?.searchProductV5?.data?.products;
   if (!Array.isArray(products)) {
-    throw new Error("Tokopedia V5 response missing products list");
+    throw new Error("JSON kosong (struktur searchProductV5 tidak ditemukan)");
+  }
+  if (products.length === 0) {
+    throw new Error("JSON kosong (0 produk dari Tokopedia)");
   }
 
   return products
