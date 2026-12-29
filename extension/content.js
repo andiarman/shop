@@ -71,6 +71,7 @@
   let lastProcessedUrl = "";
   let slowTimerId = null;
   let debounceTimerId = null;
+  let variantClickTimerId = null;
   let currentSortMode = "cheapest"; // "cheapest" | "best_match"
   let officialOnly = false;
   let lastApiResponse = null;
@@ -1121,6 +1122,33 @@
     if (debounceTimerId) clearTimeout(debounceTimerId);
     debounceTimerId = setTimeout(evaluatePage, 600);
   }
+
+  // Detect variant clicks on PDP without URL change (500ms debounce)
+  document.addEventListener("click", (e) => {
+    const host = document.getElementById(HOST_ID);
+    if (!host || host.contains(e.target)) return;
+    if (!currentWidgetState.marketplace || !isProductDetailPage(window.location.href, currentWidgetState.marketplace)) {
+      return;
+    }
+
+    if (variantClickTimerId) clearTimeout(variantClickTimerId);
+    variantClickTimerId = setTimeout(() => {
+      const info = extractProductInfo(currentWidgetState.marketplace);
+      if (info.currentPrice > 0 && info.currentPrice !== currentWidgetState.currentPrice) {
+        currentWidgetState.currentPrice = info.currentPrice;
+        if (info.cleanedTitle) {
+          currentWidgetState.cleanedTitle = info.cleanedTitle;
+        }
+        const shadow = host.shadowRoot;
+        if (shadow) {
+          shadow.getElementById("query-input").value = currentWidgetState.cleanedTitle;
+          shadow.getElementById("query-meta").textContent = `Asal: ${currentWidgetState.marketplace.toUpperCase()} • Harga varian aktif: ${formatRupiah(info.currentPrice)}`;
+          updatePriceHistoryBadge(shadow);
+          runLiveCompare(shadow);
+        }
+      }
+    }, 500);
+  });
 
   window.addEventListener("keydown", (e) => {
     if (e.altKey && e.key.toLowerCase() === "c") {

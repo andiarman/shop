@@ -1,0 +1,39 @@
+name: Stealth Pre-Scraper to Cloudflare KV
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      keywords:
+        description: "Optional comma-separated keywords to pre-scrape"
+        required: false
+        default: ""
+
+jobs:
+  scrape-to-kv:
+    name: Playwright Stealth Pre-Scrape -> Cloudflare KV (Zero Git Commit)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Playwright & Stealth
+        run: |
+          npm init -y
+          npm install playwright playwright-extra puppeteer-extra-plugin-stealth
+          npx playwright install chromium
+
+      - name: Run Stealth Scraper & Push to Cloudflare KV
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_KV_NAMESPACE_ID: ${{ secrets.CLOUDFLARE_KV_NAMESPACE_ID }}
+          CUSTOM_KEYWORDS: ${{ github.event.inputs.keywords }}
+        run: node scripts/stealth_scraper.mjs

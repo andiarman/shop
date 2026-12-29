@@ -1,9 +1,4 @@
-// CekHarga ID — Standalone Popup Controller (extension/popup.js)
-
-const DEFAULT_SETTINGS = {
-  userLocation: "",
-  githubRepo: "andiarman/shop"
-};
+// CekHarga ID — Clean Zero-Key Popup Controller (extension/popup.js)
 
 function formatRupiah(amount) {
   return "Rp" + (Number(amount) || 0).toLocaleString("id-ID");
@@ -12,7 +7,6 @@ function formatRupiah(amount) {
 document.addEventListener("DOMContentLoaded", async () => {
   const versionEl = document.getElementById("ext-version");
   const userLocationInput = document.getElementById("user-location");
-  const githubRepoInput = document.getElementById("github-repo");
   const saveBtn = document.getElementById("save-btn");
   const saveStatus = document.getElementById("save-status");
   const checkUpdateBtn = document.getElementById("check-update-btn");
@@ -26,9 +20,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   const manifest = chrome.runtime.getManifest();
   versionEl.textContent = `v${manifest.version}`;
 
-  const stored = await chrome.storage.sync.get(DEFAULT_SETTINGS);
+  const stored = await chrome.storage.sync.get({ userLocation: "" });
   userLocationInput.value = stored.userLocation || "";
-  githubRepoInput.value = stored.githubRepo || DEFAULT_SETTINGS.githubRepo;
 
   function renderUpdateState(res) {
     if (!res || !res.ok) return;
@@ -87,10 +80,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   saveBtn.addEventListener("click", async () => {
     const userLocation = userLocationInput.value.trim();
-    const githubRepo = githubRepoInput.value.trim() || DEFAULT_SETTINGS.githubRepo;
-
-    await chrome.storage.sync.set({ userLocation, githubRepo });
-    saveStatus.textContent = "Pengaturan tersimpan.";
+    await chrome.storage.sync.set({ userLocation });
+    saveStatus.textContent = "Lokasi tujuan tersimpan.";
     setTimeout(() => {
       saveStatus.textContent = "";
     }, 2500);

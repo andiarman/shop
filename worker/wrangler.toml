@@ -1,0 +1,18 @@
+name = "cekharga-id-edge"
+main = "src/index.js"
+compatibility_date = "2026-12-30"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[vars]
+# Leave empty during local/unpacked dev to allow chrome-extension://<32-char-id>.
+# Set to your exact 32-char Extension ID in production for strict pinning.
+ALLOWED_EXTENSION_ID = ""
+
+[[kv_namespaces]]
+binding = "CEKHARGA_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"

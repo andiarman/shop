@@ -1,18 +1,18 @@
-// CekHarga ID — Standalone MV3 Service Worker (extension/background.js)
-// Direct marketplace fetching + Pure JS 4-Layer Matcher + Circuit Breaker + Coalescing + History + Watchlist
+// CekHarga ID — Hybrid MV3 Service Worker (extension/background.js)
+// Tier 1 (Direct Session) + Tier 2 (Cloudflare Edge Fallback) + chrome.storage.session Circuit Breaker
 
 import { searchLazada, searchShopee, searchTokopedia } from "./fetcher.js";
 import { matchProductsWithTelemetry } from "./matcher.js";
 
-const DEFAULT_SETTINGS = {
-  userLocation: "",
-  githubRepo: "andiarman/shop"
-};
+const EDGE_WORKER_URL = "https://cekharga-id-edge.workers.dev";
+const GITHUB_REPO = "andiarman/shop";
 
 const SESSION_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const UPDATE_CHECK_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const SELECTORS_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const PRICE_SNAPSHOT_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
+
+const CIRCUIT_STORAGE_KEY = "circuit_breaker_v1";
 const CIRCUIT_FAILURE_THRESHOLD = 3;
 const CIRCUIT_RECOVERY_MS = 5 * 60 * 1000; // 5 minutes
 
@@ -45,54 +45,7 @@ const FALLBACK_SELECTORS = {
   }
 };
 
-// In-flight request coalescing & in-memory Circuit Breaker per marketplace
 const inFlightRequests = new Map();
-const circuitState = {
-  tokopedia: { failures: 0, openedAt: 0, halfOpenInFlight: false },
-  shopee: { failures: 0, openedAt: 0, halfOpenInFlight: false },
-  lazada: { failures: 0, openedAt: 0, halfOpenInFlight: false }
-};
-
-function getCircuitStatus(mp) {
-  const entry = circuitState[mp];
-  if (!entry || entry.openedAt === 0) return "CLOSED";
-  if (Date.now() - entry.openedAt >= CIRCUIT_RECOVERY_MS) return "HALF_OPEN";
-  return "OPEN";
-}
-
-function allowCircuitRequest(mp) {
-  const status = getCircuitStatus(mp);
-  if (status === "CLOSED") return true;
-  if (status === "OPEN") return false;
-  const entry = circuitState[mp];
-  if (entry.halfOpenInFlight) return false;
-  entry.halfOpenInFlight = true;
-  return true;
-}
-
-function recordCircuitSuccess(mp) {
-  const entry = circuitState[mp];
-  if (!entry) return;
-  entry.failures = 0;
-  entry.openedAt = 0;
-  entry.halfOpenInFlight = false;
-}
-
-function recordCircuitFailure(mp) {
-  const entry = circuitState[mp];
-  if (!entry) return;
-  const status = getCircuitStatus(mp);
-  entry.halfOpenInFlight = false;
-  if (status === "HALF_OPEN") {
-    entry.failures = CIRCUIT_FAILURE_THRESHOLD;
-    entry.openedAt = Date.now();
-    return;
-  }
-  entry.failures += 1;
-  if (entry.failures >= CIRCUIT_FAILURE_THRESHOLD) {
-    entry.openedAt = Date.now();
-  }
-}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -120,12 +73,38 @@ function normalizeProductUrl(rawUrl) {
   }
 }
 
-async function getSettings() {
-  const stored = await chrome.storage.sync.get(DEFAULT_SETTINGS);
-  return {
-    userLocation: (stored.userLocation || "").trim(),
-    githubRepo: (stored.githubRepo || DEFAULT_SETTINGS.githubRepo).trim()
+/**
+ * Persistent Circuit Breaker stored in chrome.storage.session (survives SW idle).
+ */
+async function loadCircuitMap() {
+  const stored = await chrome.storage.session.get(CIRCUIT_STORAGE_KEY);
+  return stored[CIRCUIT_STORAGE_KEY] || {
+    tokopedia: { failures: 0, openedAt: 0 },
+    shopee: { failures: 0, openedAt: 0 },
+    lazada: { failures: 0, openedAt: 0 }
   };
+}
+
+async function saveCircuitMap(map) {
+  await chrome.storage.session.set({ [CIRCUIT_STORAGE_KEY]: map });
+}
+
+function isCircuitAllowed(entry) {
+  if (!entry || !entry.openedAt) return true;
+  return Date.now() - entry.openedAt >= CIRCUIT_RECOVERY_MS;
+}
+
+async function recordCircuitOutcome(mp, success) {
+  const map = await loadCircuitMap();
+  const entry = map[mp] || { failures: 0, openedAt: 0 };
+  if (success) {
+    map[mp] = { failures: 0, openedAt: 0 };
+  } else {
+    const failures = (entry.failures || 0) + 1;
+    const openedAt = failures >= CIRCUIT_FAILURE_THRESHOLD ? Date.now() : 0;
+    map[mp] = { failures, openedAt };
+  }
+  await saveCircuitMap(map);
 }
 
 function makeCacheKey(source, query, currentPrice) {
@@ -154,63 +133,127 @@ async function setSessionCache(key, data) {
 }
 
 /**
- * Execute parallel marketplace fetch + Pure JS Deterministic Matcher with coalescing & circuit breaker.
+ * Tier 2 fallback: query Cloudflare Edge Worker for marketplaces that failed Tier 1.
  */
-async function executeStandaloneCompare(query, source, currentPrice, cacheKey) {
+async function fetchFromEdgeFallback(query, source, currentPrice, targetMarketplaces) {
+  if (!EDGE_WORKER_URL || targetMarketplaces.length === 0) {
+    return { ok: false, results: [], failed: targetMarketplaces };
+  }
+
+  const params = new URLSearchParams({
+    q: query,
+    source,
+    current_price: String(Math.max(0, Math.round(Number(currentPrice) || 0))),
+    marketplaces: targetMarketplaces.join(",")
+  });
+
+  const controller = new AbortController();
+  const timerId = setTimeout(() => controller.abort(), 9000);
+
+  try {
+    const res = await fetch(`${EDGE_WORKER_URL}/compare?${params.toString()}`, {
+      method: "GET",
+      headers: { "Accept": "application/json" },
+      signal: controller.signal
+    });
+    clearTimeout(timerId);
+    if (!res.ok) {
+      return { ok: false, results: [], failed: targetMarketplaces };
+    }
+    const payload = await res.json();
+    return {
+      ok: true,
+      results: Array.isArray(payload?.results) ? payload.results : [],
+      failed: Array.isArray(payload?.failed_sources) ? payload.failed_sources : []
+    };
+  } catch {
+    clearTimeout(timerId);
+    return { ok: false, results: [], failed: targetMarketplaces };
+  }
+}
+
+/**
+ * Hybrid Execution: Tier 1 Direct Session -> Tier 2 Cloudflare Edge Fallback -> 4-Layer Matcher.
+ */
+async function executeHybridCompare(query, source, currentPrice, cacheKey) {
   const started = Date.now();
+  const circuitMap = await loadCircuitMap();
+
   const fetchers = [
     { marketplace: "tokopedia", fn: searchTokopedia },
     { marketplace: "shopee", fn: searchShopee },
     { marketplace: "lazada", fn: searchLazada }
   ];
 
-  const activeFetchers = [];
-  const failedSources = [];
+  const tier1Targets = [];
+  const edgeFallbackTargets = [];
 
   for (const item of fetchers) {
-    if (allowCircuitRequest(item.marketplace)) {
-      activeFetchers.push(item);
+    if (isCircuitAllowed(circuitMap[item.marketplace])) {
+      tier1Targets.push(item);
     } else {
-      failedSources.push(`${item.marketplace}:circuit_open`);
+      edgeFallbackTargets.push(item.marketplace);
     }
   }
 
   const settled = await Promise.allSettled(
-    activeFetchers.map((item) => item.fn(query))
+    tier1Targets.map((item) => item.fn(query))
   );
 
   const rawCandidates = [];
-  settled.forEach((outcome, idx) => {
-    const mp = activeFetchers[idx].marketplace;
+  for (let i = 0; i < tier1Targets.length; i += 1) {
+    const mp = tier1Targets[i].marketplace;
+    const outcome = settled[i];
     if (outcome.status === "fulfilled" && Array.isArray(outcome.value)) {
-      recordCircuitSuccess(mp);
+      await recordCircuitOutcome(mp, true);
       rawCandidates.push(...outcome.value);
     } else {
-      recordCircuitFailure(mp);
-      failedSources.push(mp);
+      await recordCircuitOutcome(mp, false);
+      edgeFallbackTargets.push(mp);
     }
-  });
+  }
 
-  const { results, anchorPrice, filter_stats } = matchProductsWithTelemetry(
+  let failedSources = [];
+  const preMatchedFromEdge = [];
+
+  if (edgeFallbackTargets.length > 0) {
+    const edgeRes = await fetchFromEdgeFallback(query, source, currentPrice, edgeFallbackTargets);
+    if (edgeRes.ok) {
+      preMatchedFromEdge.push(...edgeRes.results);
+      failedSources = edgeRes.failed;
+    } else {
+      failedSources = edgeFallbackTargets;
+    }
+  }
+
+  const tier1Matched = matchProductsWithTelemetry(
     query,
     rawCandidates,
     Number(currentPrice) || 0
   );
 
+  // Merge Tier 1 matched + Tier 2 Edge results, deduplicating by id
+  const mergedMap = new Map();
+  for (const item of [...tier1Matched.results, ...preMatchedFromEdge]) {
+    if (!mergedMap.has(item.id)) {
+      mergedMap.set(item.id, item);
+    }
+  }
+  const mergedResults = Array.from(mergedMap.values()).sort((a, b) => a.price - b.price);
+
   const data = {
     query,
     source,
-    anchor_price: anchorPrice,
+    anchor_price: tier1Matched.anchorPrice || Number(currentPrice) || 0,
     cached: false,
     partial: failedSources.length > 0,
     failed_sources: failedSources,
-    results,
+    results: mergedResults,
     meta: {
-      total_candidates: rawCandidates.length,
-      after_anchor_filter: rawCandidates.length - filter_stats.dropped_anchor,
-      after_match: results.length,
+      total_candidates: rawCandidates.length + preMatchedFromEdge.length,
+      after_match: mergedResults.length,
       elapsed_ms: Date.now() - started,
-      filter_stats
+      filter_stats: tier1Matched.filter_stats
     }
   };
 
@@ -250,7 +293,7 @@ async function handleComparePrices({ query, source, currentPrice }, bypassSessio
     return await inFlightRequests.get(cacheKey);
   }
 
-  const promise = executeStandaloneCompare(cleanQuery, source, currentPrice, cacheKey)
+  const promise = executeHybridCompare(cleanQuery, source, currentPrice, cacheKey)
     .finally(() => {
       inFlightRequests.delete(cacheKey);
     });
@@ -448,25 +491,13 @@ async function runWatchlistCheck() {
 
 async function checkForUpdates(force = false) {
   const currentVersion = chrome.runtime.getManifest().version;
-  const settings = await getSettings();
-  const repo = settings.githubRepo;
-
-  if (!repo || !repo.includes("/")) {
-    return {
-      ok: false,
-      currentVersion,
-      hasUpdate: false,
-      error: "Format repo GitHub harus owner/repo."
-    };
-  }
-
   const localState = await chrome.storage.local.get("githubUpdateCache");
   const cache = localState.githubUpdateCache;
 
   if (
     !force &&
     cache &&
-    cache.repo === repo &&
+    cache.repo === GITHUB_REPO &&
     Date.now() - cache.checkedAt < UPDATE_CHECK_TTL_MS
   ) {
     await updateActionBadge(cache.hasUpdate);
@@ -474,7 +505,7 @@ async function checkForUpdates(force = false) {
   }
 
   try {
-    const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+    const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
       headers: { "Accept": "application/vnd.github+json" }
     });
 
@@ -495,11 +526,11 @@ async function checkForUpdates(force = false) {
       : null;
 
     const payload = {
-      repo,
+      repo: GITHUB_REPO,
       currentVersion,
       latestVersion: latestVersion || currentVersion,
       hasUpdate,
-      releaseUrl: release.html_url || `https://github.com/${repo}/releases`,
+      releaseUrl: release.html_url || `https://github.com/${GITHUB_REPO}/releases`,
       downloadUrl: zipAsset?.browser_download_url || release.html_url || "",
       checkedAt: Date.now()
     };
@@ -528,51 +559,46 @@ async function updateActionBadge(hasUpdate) {
 }
 
 async function getRemoteSelectors(force = false) {
-  const settings = await getSettings();
-  const repo = settings.githubRepo;
   const stored = await chrome.storage.local.get("remoteSelectorsCache");
   const cache = stored.remoteSelectorsCache;
 
   if (
     !force &&
     cache &&
-    cache.repo === repo &&
     cache.selectors &&
     Date.now() - cache.fetchedAt < SELECTORS_CACHE_TTL_MS
   ) {
     return { ok: true, selectors: cache.selectors, fromCache: true };
   }
 
-  if (!repo || !repo.includes("/")) {
-    return { ok: true, selectors: FALLBACK_SELECTORS, fromCache: false, fallback: true };
+  const candidateUrls = [
+    `${EDGE_WORKER_URL}/selectors`,
+    `https://raw.githubusercontent.com/${GITHUB_REPO}/main/extension/selectors.json`
+  ];
+
+  for (const url of candidateUrls) {
+    try {
+      const res = await fetch(url, { headers: { "Accept": "application/json" } });
+      if (res.ok) {
+        const parsed = await res.json();
+        await chrome.storage.local.set({
+          remoteSelectorsCache: {
+            selectors: parsed,
+            fetchedAt: Date.now()
+          }
+        });
+        return { ok: true, selectors: parsed, fromCache: false };
+      }
+    } catch {
+      // Try next source
+    }
   }
 
-  try {
-    const url = `https://raw.githubusercontent.com/${repo}/main/extension/selectors.json`;
-    const res = await fetch(url, { headers: { "Accept": "application/json" } });
-    if (!res.ok) {
-      return {
-        ok: true,
-        selectors: cache?.selectors || FALLBACK_SELECTORS,
-        fallback: true
-      };
-    }
-    const parsed = await res.json();
-    await chrome.storage.local.set({
-      remoteSelectorsCache: {
-        repo,
-        selectors: parsed,
-        fetchedAt: Date.now()
-      }
-    });
-    return { ok: true, selectors: parsed, fromCache: false };
-  } catch {
-    return {
-      ok: true,
-      selectors: cache?.selectors || FALLBACK_SELECTORS,
-      fallback: true
-    };
-  }
+  return {
+    ok: true,
+    selectors: cache?.selectors || FALLBACK_SELECTORS,
+    fallback: true
+  };
 }
 
 chrome.notifications.onClicked.addListener(async (notificationId) => {

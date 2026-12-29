@@ -22,7 +22,7 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 12px;
+      margin-bottom: 10px;
     }
     .title {
       font-size: 16px;
@@ -36,6 +36,16 @@
       padding: 2px 8px;
       border-radius: 999px;
       font-weight: 600;
+    }
+    .mode-pill {
+      font-size: 11px;
+      font-weight: 600;
+      background: #ecfdf5;
+      color: #047857;
+      border: 1px solid #a7f3d0;
+      border-radius: 8px;
+      padding: 6px 10px;
+      margin-bottom: 10px;
     }
     .card {
       background: #ffffff;
@@ -179,6 +189,8 @@
     <div class="version-pill" id="ext-version">v1.0.0</div>
   </div>
 
+  <div class="mode-pill">Mode Hybrid: Direct + Edge Aktif</div>
+
   <div class="update-banner" id="update-banner">
     <div id="update-text">Versi baru tersedia!</div>
     <a class="update-link" id="update-link" href="#" target="_blank" rel="noopener noreferrer">Unduh Rilis Terbaru (.zip)</a>
@@ -189,11 +201,7 @@
       <label for="user-location">Kota / Provinsi Tujuan (Cek Ongkir)</label>
       <input type="text" id="user-location" placeholder="Contoh: Palu, Sulawesi Tengah atau Jakarta" />
     </div>
-    <div>
-      <label for="github-repo">GitHub Repo (Update Checker)</label>
-      <input type="text" id="github-repo" placeholder="andiarman/shop" />
-    </div>
-    <button class="btn btn-primary" id="save-btn">Simpan Pengaturan</button>
+    <button class="btn btn-primary" id="save-btn">Simpan Lokasi</button>
     <div class="status" id="save-status"></div>
   </div>
 

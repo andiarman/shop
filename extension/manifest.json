@@ -2,21 +2,32 @@
   "manifest_version": 3,
   "name": "CekHarga ID — Pembanding Harga Marketplace",
   "version": "1.0.0",
-  "description": "Bandingkan harga produk termurah di Tokopedia (TikTok Shop), Shopee, dan Lazada secara otomatis 100% di browser Anda.",
+  "description": "Bandingkan harga produk termurah di Tokopedia (TikTok Shop), Shopee, dan Lazada dengan Mode Hybrid (Direct + Cloudflare Edge).",
   "permissions": [
     "storage",
     "tabs",
     "alarms",
-    "notifications"
+    "notifications",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
     "https://*.tokopedia.com/*",
     "https://gql.tokopedia.com/*",
     "https://*.shopee.co.id/*",
     "https://*.lazada.co.id/*",
+    "https://*.workers.dev/*",
     "https://api.github.com/*",
     "https://raw.githubusercontent.com/*"
   ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "marketplace_headers",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  },
   "background": {
     "service_worker": "background.js",
     "type": "module"

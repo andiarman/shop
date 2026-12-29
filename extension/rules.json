@@ -1,0 +1,32 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        { "header": "Origin", "operation": "set", "value": "https://www.tokopedia.com" },
+        { "header": "Referer", "operation": "set", "value": "https://www.tokopedia.com/" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||gql.tokopedia.com/",
+      "resourceTypes": ["xmlhttprequest"]
+    }
+  },
+  {
+    "id": 2,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        { "header": "Origin", "operation": "set", "value": "https://shopee.co.id" },
+        { "header": "Referer", "operation": "set", "value": "https://shopee.co.id/" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||shopee.co.id/api/v4/",
+      "resourceTypes": ["xmlhttprequest"]
+    }
+  }
+]
