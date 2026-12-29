@@ -17,7 +17,7 @@ let currentData = null;
 let lastRenderedList = [];
 let userLocation = "";
 let currentSort = "cheapest";
-const filters = { official: false, pmPro: false, plus: false, freeShipping: false, highRating: false };
+const filters = { official: false, pmPro: false, plus: false, freeShipping: false, highRating: false, hideKwMinus: false };
 
 function formatRupiah(amount) {
   return "Rp" + (Number(amount) || 0).toLocaleString("id-ID");
@@ -213,6 +213,9 @@ function render() {
   if (filters.plus) list = list.filter((i) => i.is_plus);
   if (filters.freeShipping) list = list.filter((i) => i.is_free_shipping);
   if (filters.highRating) list = list.filter((i) => (Number(i.rating) || 0) >= 4.8);
+  if (filters.hideKwMinus) {
+    list = list.filter((i) => !(Array.isArray(i.languageFlags) && i.languageFlags.some((f) => f.kind === "counterfeit" || f.kind === "defect")));
+  }
 
   list = list.map((item) => {
     const ship = estimateShipping(item.shop_location, item.weightGrams, item.is_free_shipping);
@@ -250,6 +253,10 @@ function render() {
       : "";
     const warnings = (item.hiddenRisks?.warnings || []).map((w) => `<span class="chip-warn">${escapeHtml(w)}</span>`).join("");
     const perks = (item.hiddenRisks?.perks || []).map((p) => `<span class="chip-perk">${escapeHtml(p)}</span>`).join("");
+    const langChips = (item.languageFlags || []).map((f) => {
+      const cls = f.severity === "critical" ? "chip-critical" : (f.severity === "info" ? "chip-info" : "chip-warn");
+      return `<span class="${cls}" title="${escapeHtml(f.detail || "")}">${escapeHtml(f.label)}</span>`;
+    }).join("");
 
     return `
       <div class="result-card">
@@ -263,7 +270,7 @@ function render() {
           ${diffBadge}
         </div>
         <div class="meta-text">Est. total: <b>${formatRupiah(item._estTotal)}</b> (${escapeHtml(item._ship.label)})</div>
-        <div style="display:flex;gap:4px;flex-wrap:wrap;">${warnings}${perks}</div>
+        <div style="display:flex;gap:4px;flex-wrap:wrap;">${langChips}${warnings}${perks}</div>
         <div class="meta-row">
           <span class="meta-text">${escapeHtml(item.shop_name)}${item.shop_location ? ` • ${escapeHtml(item.shop_location)}` : ""}</span>
           ${locBadge}

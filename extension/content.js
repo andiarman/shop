@@ -73,7 +73,8 @@
     pmPro: false,
     plus: false,
     freeShipping: false,
-    highRating: false
+    highRating: false,
+    hideKwMinus: false
   };
   let lastApiResponse = null;
   let lastFromSessionCache = false;
@@ -709,6 +710,15 @@
           text-align: left;
         }
         .risk-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+        .chip-critical {
+          background: #fee2e2;
+          color: #991b1b;
+          font-size: 10px;
+          font-weight: 700;
+          padding: 2px 6px;
+          border-radius: 5px;
+          border: 1px solid #fecaca;
+        }
         .chip-warn {
           background: #ffedd5;
           color: #9a3412;
@@ -717,7 +727,7 @@
           padding: 2px 6px;
           border-radius: 5px;
         }
-        .chip-perk {
+        .chip-perk, .chip-info {
           background: #dbeafe;
           color: #1e40af;
           font-size: 10px;
@@ -913,6 +923,7 @@
             <button class="chip-toggle" data-filter="plus">PLUS</button>
             <button class="chip-toggle" data-filter="freeShipping">Bebas Ongkir</button>
             <button class="chip-toggle" data-filter="highRating">Rating 4.8+</button>
+            <button class="chip-toggle" data-filter="hideKwMinus">Sembunyikan KW &amp; Minus</button>
           </div>
 
           <div class="section-row">
@@ -1688,8 +1699,17 @@
     }</div>`;
   }
 
+  function renderLanguageFlagsHtml(flags) {
+    if (!Array.isArray(flags) || flags.length === 0) return "";
+    return `<div class="risk-chips">${flags.map((f) => {
+      const cls = f.severity === "critical" ? "chip-critical" : (f.severity === "info" ? "chip-info" : "chip-warn");
+      const titleAttr = f.detail ? ` title="${escapeHtml(f.detail)}"` : "";
+      return `<span class="${cls}"${titleAttr}>${escapeHtml(f.label)}</span>`;
+    }).join("")}</div>`;
+  }
+
   function renderIntelligencePanel(panelEl, candidate, intel) {
-    const { detail, reviews, trust, hiddenRisks } = intel;
+    const { detail, reviews, trust, hiddenRisks, languageFlags } = intel;
     const variants = Array.isArray(detail?.variants) ? detail.variants : [];
     const tx = detail?.txStats || {};
 
@@ -1732,6 +1752,7 @@
         <span>Risiko Negatif: ${trust.negativeRatio}%</span>
       </div>
       ${recycledNote}
+      ${renderLanguageFlagsHtml(languageFlags)}
       ${renderRiskChipsHtml(hiddenRisks)}
       <div class="shop-meta">
         <b>Berat:</b> ${escapeHtml(weightStr)} • <b>Proses Pesanan:</b> ${escapeHtml(procStr)} • <b>Status Toko:</b> ${escapeHtml(onlineStr)}
@@ -1821,6 +1842,9 @@
     if (activeFilters.plus) results = results.filter((i) => i.is_plus);
     if (activeFilters.freeShipping) results = results.filter((i) => i.is_free_shipping);
     if (activeFilters.highRating) results = results.filter((i) => (Number(i.rating) || 0) >= 4.8);
+    if (activeFilters.hideKwMinus) {
+      results = results.filter((i) => !(Array.isArray(i.languageFlags) && i.languageFlags.some((f) => f.kind === "counterfeit" || f.kind === "defect")));
+    }
 
     if (results.length === 0) {
       currentDisplayedResults = [];
@@ -1874,6 +1898,7 @@
       const discount = item.discount_percent > 0 ? ` (-${item.discount_percent}%)` : "";
       const diffBadge = renderPriceDiffBadge(item.price, anchorPrice);
       const riskChipsHtml = renderRiskChipsHtml(item.hiddenRisks);
+      const langFlagsHtml = renderLanguageFlagsHtml(item.languageFlags);
       const locBadge = getLocationBadge(item.shop_location);
       const shopMeta = item.shop_location ? `${item.shop_name} • ${item.shop_location}` : item.shop_name;
       const shippingLine = item._shipping.needsLocation
@@ -1896,6 +1921,7 @@
             ${diffBadge}
           </div>
           ${shippingLine}
+          ${langFlagsHtml}
           ${riskChipsHtml}
           <div class="shop-row">
             <span class="shop-meta">${escapeHtml(shopMeta)}</span>

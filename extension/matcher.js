@@ -1,6 +1,15 @@
 // @ts-check
 // CekHarga ID — Pure JS 4-Layer Zero-AI Deterministic Matcher (extension/matcher.js)
 
+import {
+  BRAND_TYPO_MAP,
+  BUYER_REDFLAG_WORDS,
+  COUNTERFEIT_REGEXES,
+  DEFECT_CONDITION_REGEXES,
+  LEETSPEAK_BRAND_RULES,
+  SCAM_SIGNAL_REGEXES
+} from "./lexicon.js";
+
 const ANCHOR_MIN_RATIO = 0.40;
 const ANCHOR_MAX_RATIO = 1.60;
 const MIN_MATCH_SCORE = 0.65;
@@ -11,7 +20,7 @@ const TRAP_KEYWORDS = new Set([
   "kabel", "cable", "charger", "adaptor", "adapter", "strap", "tali",
   "eartips", "earpad", "busa", "cover", "pouch", "tas", "dompet",
   "dus", "kotak", "box only", "kardus", "dp", "down payment", "pelunasan",
-  "bekas", "second", "seken", "preloved", "minus", "rusak", "kanibalan",
+  "rusak", "kanibalan",
   "refill", "isi ulang", "sachet", "ecer", "eceran", "sample", "tester"
 ]);
 
@@ -352,31 +361,18 @@ export function matchProductsWithTelemetry(sourceTitle, candidates, currentPrice
   return { results: matched, anchorPrice, filter_stats: stats, grayZoneCandidates };
 }
 
-const BRAND_TYPO_MAP = {
-  iped: "ipad",
-  ipon: "iphone",
-  ipong: "iphone",
-  samsul: "samsung",
-  samzung: "samsung",
-  macbuk: "macbook",
-  mekbuk: "macbook",
-  siomi: "xiaomi",
-  somi: "xiaomi",
-  xomi: "xiaomi",
-  lenopo: "lenovo",
-  logitek: "logitech",
-  airpod: "airpods",
-  erpod: "airpods"
-};
-
 /**
- * Normalize brand typo / keyword cloaking before searching and matching.
+ * Normalize brand typo, leetspeak, and keyword cloaking before searching and matching.
  */
 export function correctBrandTypos(query) {
   const original = String(query || "").trim();
   if (!original) return { corrected: "", wasCorrected: false };
 
-  let updated = original.replace(/\bip\s+(\d{1,2})\b/gi, "iphone $1");
+  let updated = original;
+  for (const rule of LEETSPEAK_BRAND_RULES) {
+    updated = updated.replace(rule.pattern, rule.replacement);
+  }
+  updated = updated.replace(/\bip\s+(\d{1,2})\b/gi, "iphone $1");
   updated = updated
     .split(/\s+/)
     .map((token) => {
@@ -422,10 +418,7 @@ export function relaxSearchQuery(cleanedQuery) {
   return relaxed.join(" ");
 }
 
-export const RED_FLAG_KEYWORDS = [
-  "rusak", "palsu", "kw", "beda", "salah kirim", "retur",
-  "pecah", "tidak sesuai", "lama", "batal", "kosong"
-];
+export const RED_FLAG_KEYWORDS = BUYER_REDFLAG_WORDS;
 
 const UNRELATED_CATEGORY_NOUNS = [
   "masker", "baju", "kaos", "celana", "makanan", "mainan",
@@ -530,6 +523,74 @@ export function analyzeProductTrust(candidate, _detail, reviews) {
     isRecycledListing: recycled.isRecycled,
     recycledReason: recycled.reason
   };
+}
+
+/**
+ * Analyze listing title, shop name, variants, and reviews against Tokopedia market lexicon.
+ * Returns severity-tagged flags: critical (red), warning (orange), info (blue).
+ * @param {any} product
+ * @param {any} [detail=null]
+ * @param {any} [reviews=null]
+ * @returns {Array<{ severity: "critical" | "warning" | "info", label: string, detail: string, kind: string }>}
+ */
+export function analyzeListingLanguage(product, detail = null, reviews = null) {
+  /** @type {Array<{ severity: "critical" | "warning" | "info", label: string, detail: string, kind: string }>} */
+  const flags = [];
+  const seenLabels = new Set();
+  const addFlag = (severity, label, detailText, kind) => {
+    if (seenLabels.has(label)) return;
+    seenLabels.add(label);
+    flags.push({ severity, label, detail: detailText, kind });
+  };
+
+  const title = String(product?.title || product?.name || "");
+  const shopName = String(product?.shop_name || "");
+  const variantText = Array.isArray(detail?.variants)
+    ? detail.variants.map((v) => String(v.name || "")).join(" ")
+    : "";
+  const combinedListingText = `${title} ${shopName} ${variantText}`.trim();
+
+  const negReviewText = Array.isArray(reviews?.negativeReviews)
+    ? reviews.negativeReviews.map((r) => String(r.message || "")).join(" ")
+    : "";
+
+  for (const rule of SCAM_SIGNAL_REGEXES) {
+    if (rule.pattern.test(combinedListingText) || (rule.kind === "off_platform" && rule.pattern.test(negReviewText))) {
+      if (rule.kind === "box_dp") {
+        addFlag("critical", "Hanya Dus / DP", rule.label, "scam_box_dp");
+      } else {
+        addFlag("critical", "Indikasi Penipuan / Kontak Luar", rule.label, "scam_contact");
+      }
+    }
+  }
+
+  for (const rule of COUNTERFEIT_REGEXES) {
+    if (rule.pattern.test(combinedListingText)) {
+      addFlag("critical", "Indikasi Non-Ori / KW", rule.label, "counterfeit");
+      break;
+    }
+  }
+
+  if (/\b(?:kw|kawew?|palsu|nggak\s*ori|abal-abal)\b/i.test(negReviewText)) {
+    addFlag("critical", "Indikasi Non-Ori / KW", "Keluhan pembeli di ulasan", "counterfeit");
+  }
+
+  for (const rule of DEFECT_CONDITION_REGEXES) {
+    if (rule.pattern.test(combinedListingText)) {
+      if (rule.category === "defect") {
+        addFlag("warning", "Barang Bekas / Minus / Batangan", rule.label, "defect");
+      } else {
+        addFlag("warning", "Ex-Inter / Bypass / Refurbish", rule.label, "refurb_inter");
+      }
+    }
+  }
+
+  const typoCheck = correctBrandTypos(title);
+  if (typoCheck.wasCorrected) {
+    addFlag("info", "Koreksi Typo Merek", `Terdeteksi plesetan -> ${typoCheck.corrected}`, "brand_typo");
+  }
+
+  return flags;
 }
 
 /**

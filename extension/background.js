@@ -8,6 +8,7 @@ import {
   searchTokopediaWithMeta
 } from "./fetcher.js";
 import {
+  analyzeListingLanguage,
   analyzeProductTrust,
   correctBrandTypos,
   detectPriceAnomaly,
@@ -351,7 +352,8 @@ async function executeTokopediaCompare(
 
   const enrichedResults = results.map((item) => ({
     ...item,
-    hiddenRisks: evaluateHiddenRisks(item)
+    hiddenRisks: evaluateHiddenRisks(item),
+    languageFlags: analyzeListingLanguage(item)
   }));
 
   const candidatePrices = enrichedResults.map((r) => r.price);
@@ -698,11 +700,13 @@ async function handleGetProductIntelligence({ candidate, preFetchedDetail, preFe
 
     const trust = analyzeProductTrust(candidate, detail || {}, reviews || {});
     const hiddenRisks = evaluateHiddenRisks(candidate, detail || {});
+    const languageFlags = analyzeListingLanguage(candidate, detail || {}, reviews || {});
     const data = {
       detail: detail || { variants: [], txStats: {} },
       reviews: reviews || { ratingScore: 0, totalReviews: 0, distribution: {}, negativeReviews: [], positiveReviews: [] },
       trust,
-      hiddenRisks
+      hiddenRisks,
+      languageFlags
     };
 
     await setSessionCache(cacheKey, data);

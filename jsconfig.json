@@ -10,6 +10,7 @@
     "lib": ["ES2022", "DOM", "WebWorker"]
   },
   "include": [
+    "extension/lexicon.js",
     "extension/matcher.js",
     "extension/visual_hash.js",
     "extension/db.js"
