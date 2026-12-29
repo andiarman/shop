@@ -4,10 +4,11 @@
 import {
   fetchTokopediaProductDetail,
   fetchTokopediaReviews,
-  searchTokopedia
+  searchTokopediaWithMeta
 } from "./fetcher.js";
 import {
   analyzeProductTrust,
+  correctBrandTypos,
   evaluateHiddenRisks,
   matchProductsWithTelemetry,
   relaxSearchQuery
@@ -166,8 +167,9 @@ async function setSessionCache(key, data) {
  * Tokopedia-Only Execution: searchTokopedia -> 4-Layer Deterministic Matcher.
  * Returns specific error reasons (HTTP 403, Timeout, JSON kosong, 0 produk lolos filter).
  */
-async function executeTokopediaCompare(query, source, currentPrice, cacheKey, preFetchedCandidates = null, pageError = "") {
+async function executeTokopediaCompare(query, source, currentPrice, cacheKey, preFetchedCandidates = null, pageError = "", preAdsFiltered = 0) {
   const started = Date.now();
+  const { corrected: effectiveQuery, wasCorrected } = correctBrandTypos(query);
   const backoff = await getHardBackoffStatus("tokopedia");
   if (backoff.active) {
     return {
@@ -197,10 +199,13 @@ async function executeTokopediaCompare(query, source, currentPrice, cacheKey, pr
   }
 
   let rawCandidates = Array.isArray(preFetchedCandidates) ? preFetchedCandidates : [];
+  let adsFiltered = Number(preAdsFiltered) || 0;
 
   if (rawCandidates.length === 0) {
     try {
-      rawCandidates = await searchTokopedia(query);
+      const searchRes = await searchTokopediaWithMeta(effectiveQuery);
+      rawCandidates = searchRes.items;
+      adsFiltered = searchRes.adsFiltered;
       await recordCircuitOutcome("tokopedia", true);
     } catch (err) {
       const reason = err?.message || "Gagal mengambil data Tokopedia";
@@ -230,31 +235,33 @@ async function executeTokopediaCompare(query, source, currentPrice, cacheKey, pr
   }
 
   let { results, anchorPrice, filter_stats } = matchProductsWithTelemetry(
-    query,
+    effectiveQuery,
     rawCandidates,
-    Number(currentPrice) || 0
+    Number(currentPrice) || 0,
+    adsFiltered
   );
 
   let relaxedQuery = null;
 
   // Auto-Relaxation Query: max 1 retry if 0 products passed and no circuit/backoff error
   if (results.length === 0) {
-    const candidateRelaxed = relaxSearchQuery(query);
-    if (candidateRelaxed && candidateRelaxed.toLowerCase() !== query.toLowerCase()) {
+    const candidateRelaxed = relaxSearchQuery(effectiveQuery);
+    if (candidateRelaxed && candidateRelaxed.toLowerCase() !== effectiveQuery.toLowerCase()) {
       try {
-        const relaxedCandidates = await searchTokopedia(candidateRelaxed);
+        const relaxedSearch = await searchTokopediaWithMeta(candidateRelaxed);
         await recordCircuitOutcome("tokopedia", true);
-        if (relaxedCandidates.length > 0) {
+        if (relaxedSearch.items.length > 0) {
           const relaxedMatch = matchProductsWithTelemetry(
             candidateRelaxed,
-            relaxedCandidates,
-            Number(currentPrice) || 0
+            relaxedSearch.items,
+            Number(currentPrice) || 0,
+            relaxedSearch.adsFiltered
           );
           if (relaxedMatch.results.length > 0) {
             results = relaxedMatch.results;
             anchorPrice = relaxedMatch.anchorPrice;
             filter_stats = relaxedMatch.filter_stats;
-            rawCandidates = relaxedCandidates;
+            rawCandidates = relaxedSearch.items;
             relaxedQuery = candidateRelaxed;
           }
         }
@@ -290,6 +297,7 @@ async function executeTokopediaCompare(query, source, currentPrice, cacheKey, pr
       total_candidates: rawCandidates.length,
       after_match: enrichedResults.length,
       elapsed_ms: Date.now() - started,
+      corrected_query: wasCorrected ? effectiveQuery : null,
       relaxed_query: relaxedQuery,
       filter_stats
     }
@@ -304,7 +312,7 @@ async function executeTokopediaCompare(query, source, currentPrice, cacheKey, pr
   };
 }
 
-async function handleComparePrices({ query, source, currentPrice, preFetchedCandidates, pageError }, bypassSessionCache = false) {
+async function handleComparePrices({ query, source, currentPrice, preFetchedCandidates, pageError, adsFiltered }, bypassSessionCache = false) {
   const cleanQuery = String(query || "").trim();
   if (cleanQuery.length < 2) {
     return {
@@ -329,7 +337,7 @@ async function handleComparePrices({ query, source, currentPrice, preFetchedCand
     return await inFlightRequests.get(cacheKey);
   }
 
-  const promise = executeTokopediaCompare(cleanQuery, source, currentPrice, cacheKey, preFetchedCandidates, pageError)
+  const promise = executeTokopediaCompare(cleanQuery, source, currentPrice, cacheKey, preFetchedCandidates, pageError, adsFiltered)
     .finally(() => {
       inFlightRequests.delete(cacheKey);
     });

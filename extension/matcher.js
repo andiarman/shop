@@ -245,9 +245,10 @@ function resolveAnchorPrice(candidates, currentPrice) {
 /**
  * Run 4-Layer Zero-AI Deterministic Matcher and return { results, anchorPrice, filter_stats }.
  */
-export function matchProductsWithTelemetry(sourceTitle, candidates, currentPrice = 0) {
+export function matchProductsWithTelemetry(sourceTitle, candidates, currentPrice = 0, adsFiltered = 0) {
   const stats = {
     raw: candidates.length,
+    ads_filtered: adsFiltered,
     dropped_anchor: 0,
     dropped_trap: 0,
     dropped_spec: 0,
@@ -269,10 +270,11 @@ export function matchProductsWithTelemetry(sourceTitle, candidates, currentPrice
   }
   stats.dropped_anchor = candidates.length - anchorFiltered.length;
 
-  const srcNorm = normalizeText(sourceTitle);
-  const srcSpecs = extractSpecs(sourceTitle);
-  const srcModels = extractModelCodes(sourceTitle);
-  const srcVariants = extractVariantSuffixes(sourceTitle);
+  const { corrected: normalizedSourceTitle } = correctBrandTypos(sourceTitle);
+  const srcNorm = normalizeText(normalizedSourceTitle);
+  const srcSpecs = extractSpecs(normalizedSourceTitle);
+  const srcModels = extractModelCodes(normalizedSourceTitle);
+  const srcVariants = extractVariantSuffixes(normalizedSourceTitle);
 
   const matched = [];
 
@@ -340,6 +342,45 @@ export function matchProductsWithTelemetry(sourceTitle, candidates, currentPrice
   return { results: matched, anchorPrice, filter_stats: stats };
 }
 
+const BRAND_TYPO_MAP = {
+  iped: "ipad",
+  ipon: "iphone",
+  ipong: "iphone",
+  samsul: "samsung",
+  samzung: "samsung",
+  macbuk: "macbook",
+  mekbuk: "macbook",
+  siomi: "xiaomi",
+  somi: "xiaomi",
+  xomi: "xiaomi",
+  lenopo: "lenovo",
+  logitek: "logitech",
+  airpod: "airpods",
+  erpod: "airpods"
+};
+
+/**
+ * Normalize brand typo / keyword cloaking before searching and matching.
+ */
+export function correctBrandTypos(query) {
+  const original = String(query || "").trim();
+  if (!original) return { corrected: "", wasCorrected: false };
+
+  let updated = original.replace(/\bip\s+(\d{1,2})\b/gi, "iphone $1");
+  updated = updated
+    .split(/\s+/)
+    .map((token) => {
+      const low = token.toLowerCase();
+      return BRAND_TYPO_MAP[low] || token;
+    })
+    .join(" ");
+
+  return {
+    corrected: updated,
+    wasCorrected: updated.toLowerCase() !== original.toLowerCase()
+  };
+}
+
 const COLOR_VARIANT_WORDS = new Set([
   "hitam", "putih", "biru", "merah", "hijau", "kuning", "abu", "silver", "gold",
   "pink", "ungu", "bening", "transparan", "black", "white", "blue", "red",
@@ -376,9 +417,65 @@ export const RED_FLAG_KEYWORDS = [
   "pecah", "tidak sesuai", "lama", "batal", "kosong"
 ];
 
+const UNRELATED_CATEGORY_NOUNS = [
+  "masker", "baju", "kaos", "celana", "makanan", "mainan",
+  "plastik", "botol", "jilbab", "hijab", "kue", "snack"
+];
+
+const TITLE_STOPWORDS = new Set([
+  "original", "ori", "resmi", "murah", "baru", "promo", "garansi",
+  "diskon", "termurah", "terlaris", "untuk", "dengan", "yang", "dan"
+]);
+
+const BAIT_VARIANT_WORDS = [
+  "bubble", "buble", "packing", "kardus", "dus", "box", "kabel",
+  "charger", "extra", "tambahan", "garansi", "tanpa", "unit only"
+];
+
+function detectRecycledListing(title, reviews) {
+  const allReviews = [
+    ...(Array.isArray(reviews?.negativeReviews) ? reviews.negativeReviews : []),
+    ...(Array.isArray(reviews?.positiveReviews) ? reviews.positiveReviews : [])
+  ];
+  if (allReviews.length === 0) return { isRecycled: false, reason: "" };
+
+  const titleLower = String(title || "").toLowerCase();
+  const coreKeywords = titleLower
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !TITLE_STOPWORDS.has(w));
+
+  const combinedText = allReviews.map((r) => String(r.message || "").toLowerCase()).join(" ");
+  for (const noun of UNRELATED_CATEGORY_NOUNS) {
+    const nounRegex = new RegExp(`\\b${noun}\\b`, "i");
+    if (nounRegex.test(combinedText) && !nounRegex.test(titleLower)) {
+      return {
+        isRecycled: true,
+        reason: `Ulasan lama tidak cocok dengan judul produk saat ini (menyebut '${noun}')`
+      };
+    }
+  }
+
+  const longReviews = allReviews.filter((r) => String(r.message || "").trim().length > 20);
+  if (longReviews.length >= 5 && coreKeywords.length > 0) {
+    const anyMatch = longReviews.some((r) => {
+      const msg = String(r.message || "").toLowerCase();
+      return coreKeywords.some((kw) => msg.includes(kw));
+    });
+    if (!anyMatch) {
+      return {
+        isRecycled: true,
+        reason: "Ulasan lama tidak cocok dengan judul produk saat ini"
+      };
+    }
+  }
+
+  return { isRecycled: false, reason: "" };
+}
+
 /**
  * Deterministic Buyer Trust & Risk Analyzer (Zero-AI).
- * Evaluates negative review ratio (stars 1-2) and red-flag complaints.
+ * Evaluates negative review ratio, red-flag complaints, and recycled/hijacked listings.
  */
 export function analyzeProductTrust(candidate, _detail, reviews) {
   const dist = reviews?.distribution || {};
@@ -398,13 +495,14 @@ export function analyzeProductTrust(candidate, _detail, reviews) {
   const redFlagsFound = RED_FLAG_KEYWORDS.filter((kw) => negMessages.includes(kw));
   const rating = Number(reviews?.ratingScore || candidate?.rating || 0);
   const isTrustedTier = Boolean(candidate?.is_official || candidate?.is_pm_pro);
+  const recycled = detectRecycledListing(candidate?.title || "", reviews);
 
   let status = "warning";
   let label = "Perlu Cek Ulasan";
 
-  if (negativeRatio > 8 || redFlagsFound.length >= 3) {
+  if (recycled.isRecycled || negativeRatio > 8 || redFlagsFound.length >= 3) {
     status = "high_risk";
-    label = "Risiko Tinggi";
+    label = recycled.isRecycled ? "Indikasi Produk Daur Ulang" : "Risiko Tinggi";
   } else if (isTrustedTier && rating >= 4.7 && negativeRatio < 3 && redFlagsFound.length === 0) {
     status = "safe";
     label = "Aman / Terpercaya";
@@ -418,7 +516,9 @@ export function analyzeProductTrust(candidate, _detail, reviews) {
     label,
     negativeRatio,
     totalReviews,
-    redFlagsFound
+    redFlagsFound,
+    isRecycledListing: recycled.isRecycled,
+    recycledReason: recycled.reason
   };
 }
 
@@ -428,6 +528,38 @@ export function analyzeProductTrust(candidate, _detail, reviews) {
 export function evaluateHiddenRisks(product, detail = null) {
   const warnings = [];
   const perks = [];
+  const baitVariantNames = [];
+
+  const variants = Array.isArray(detail?.variants) ? detail.variants : [];
+  const available = variants.filter((v) => v.isAvailable && v.price > 0);
+  if (available.length >= 2) {
+    const prices = available.map((v) => v.price);
+    const minP = Math.min(...prices);
+    const maxP = Math.max(...prices);
+    const titleLower = String(product?.title || "").toLowerCase();
+
+    let hasBait = minP > 0 && (maxP / minP > 3);
+    const cheapestVar = available.find((v) => v.price === minP);
+    if (cheapestVar) {
+      const vLow = String(cheapestVar.name || "").toLowerCase();
+      for (const bw of BAIT_VARIANT_WORDS) {
+        if (vLow.includes(bw) && !titleLower.includes(bw)) {
+          hasBait = true;
+          baitVariantNames.push(cheapestVar.name);
+          break;
+        }
+      }
+    }
+    if (hasBait) {
+      for (const v of available) {
+        const vLow = String(v.name || "").toLowerCase();
+        if (BAIT_VARIANT_WORDS.some((bw) => vLow.includes(bw) && !titleLower.includes(bw))) {
+          if (!baitVariantNames.includes(v.name)) baitVariantNames.push(v.name);
+        }
+      }
+      warnings.push("Varian Umpan (Cek Harga Asli)");
+    }
+  }
 
   const isPreOrder = Boolean(detail?.isPreOrder ?? product?.isPreOrder);
   const preorderDuration = String(detail?.preorderDuration || product?.preorderDuration || "").trim();
@@ -471,5 +603,5 @@ export function evaluateHiddenRisks(product, detail = null) {
     perks.push("Ada Voucher Toko");
   }
 
-  return { warnings, perks };
+  return { warnings, perks, baitVariantNames };
 }

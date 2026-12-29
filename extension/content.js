@@ -641,6 +641,7 @@
           font-size: 11px;
         }
         .variant-chip.oos { opacity: 0.55; text-decoration: line-through; }
+        .variant-chip.bait { background: #fef2f2; border-color: #fca5a5; color: #991b1b; }
         .rev-tabs { display: flex; gap: 4px; }
         .rev-tab {
           flex: 1;
@@ -1014,6 +1015,7 @@
           data {
             products {
               id name url rating
+              ads { id productClickURL }
               mediaURL { image }
               price { text number original discountPercentage }
               shop { name city tier }
@@ -1045,12 +1047,19 @@
       console.warn("[CekHarga] Raw GQL Response:", root);
       const htmlFallback = await fetchTokopediaSearchHtmlFallback(query);
       if (htmlFallback && htmlFallback.length > 0) {
-        return { candidates: htmlFallback, error: "" };
+        return { candidates: htmlFallback, error: "", adsFiltered: 0 };
       }
-      return { candidates: null, error: root?._httpError || "" };
+      return { candidates: null, error: root?._httpError || "", adsFiltered: 0 };
     }
 
-    const candidates = products.slice(0, 15).map((p) => {
+    let adsFiltered = 0;
+    const organic = products.filter((p) => {
+      const isAd = Boolean(p?.ads?.id || p?.ads?.productClickURL);
+      if (isAd) adsFiltered += 1;
+      return !isAd;
+    });
+
+    const candidates = organic.slice(0, 15).map((p) => {
       const price = parseIdrPrice(p.price?.number ?? p.price?.text ?? p.price);
       const orig = parseIdrPrice(p.price?.original) || price;
       const tier = Number(p.shop?.tier || 0);
@@ -1107,7 +1116,7 @@
       };
     }).filter((item) => item.title && item.price > 0 && item.url);
 
-    return { candidates, error: "" };
+    return { candidates, error: "", adsFiltered };
   }
 
   function normalizeUrlPath(raw) {
@@ -1315,7 +1324,7 @@
       if (msgEl) msgEl.textContent = "Mengambil data dari Tokopedia...";
     }, LOADING_SLOW_THRESHOLD_MS);
 
-    const { candidates: preFetchedCandidates, error: pageError } =
+    const { candidates: preFetchedCandidates, error: pageError, adsFiltered } =
       await fetchTokopediaFromPageContext(currentWidgetState.cleanedTitle);
 
     chrome.runtime.sendMessage(
@@ -1326,7 +1335,8 @@
           source: "tokopedia",
           currentPrice: currentWidgetState.currentPrice,
           preFetchedCandidates,
-          pageError
+          pageError,
+          adsFiltered
         }
       },
       (res) => {
@@ -1384,11 +1394,13 @@
     const variants = Array.isArray(detail?.variants) ? detail.variants : [];
     const tx = detail?.txStats || {};
 
+    const baitNames = new Set(hiddenRisks?.baitVariantNames || []);
     const variantsHtml = variants.length > 0
       ? variants.slice(0, 10).map((v) => {
           const oosClass = v.isAvailable ? "" : "oos";
+          const baitClass = baitNames.has(v.name) ? "bait" : "";
           const priceStr = v.price > 0 ? formatRupiah(v.price) : "-";
-          return `<span class="variant-chip ${oosClass}">${escapeHtml(v.name)}: <b>${priceStr}</b>${v.isAvailable ? "" : " (Habis)"}</span>`;
+          return `<span class="variant-chip ${oosClass} ${baitClass}">${escapeHtml(v.name)}: <b>${priceStr}</b>${v.isAvailable ? "" : " (Habis)"}${baitClass ? " (Umpan)" : ""}</span>`;
         }).join("")
       : `<span class="shop-meta">Produk tunggal / tidak ada varian terpisah.</span>`;
 
@@ -1411,11 +1423,16 @@
       `).join("");
     };
 
+    const recycledNote = trust.isRecycledListing
+      ? `<div class="chip-warn" title="${escapeHtml(trust.recycledReason)}">${escapeHtml(trust.recycledReason || "Ulasan lama tidak cocok dengan judul produk saat ini")}</div>`
+      : "";
+
     panelEl.innerHTML = `
       <div class="trust-banner trust-${escapeHtml(trust.status)}">
         <span>${escapeHtml(trust.label)}</span>
         <span>Risiko Negatif: ${trust.negativeRatio}%</span>
       </div>
+      ${recycledNote}
       ${renderRiskChipsHtml(hiddenRisks)}
       <div class="shop-meta">
         <b>Berat:</b> ${escapeHtml(weightStr)} • <b>Proses Pesanan:</b> ${escapeHtml(procStr)} • <b>Status Toko:</b> ${escapeHtml(onlineStr)}
@@ -1448,35 +1465,50 @@
   }
 
   function estimateShippingCost(shopLocation, targetUserLocation, weightGrams, hasBebasOngkir) {
-    if (hasBebasOngkir) {
-      return { cost: 0, label: "Est. Ongkir Rp0 (Bebas Ongkir)", needsLocation: false };
-    }
     if (!targetUserLocation) {
-      return { cost: 0, label: "Isi kota di popup untuk estimasi ongkir", needsLocation: true };
+      return {
+        cost: 0,
+        label: hasBebasOngkir ? "Bebas Ongkir (Isi kota untuk cek subsidi)" : "Isi kota di popup untuk estimasi ongkir",
+        needsLocation: !hasBebasOngkir
+      };
     }
 
     const kg = Math.max(1, Math.ceil((Number(weightGrams) || 500) / 1000));
     const userTokens = targetUserLocation.toLowerCase().split(/[,.\s]+/).filter((t) => t.length >= 3);
     const shopLow = String(shopLocation || "").toLowerCase();
 
+    let baseCost = 32000 * kg;
     if (shopLow && userTokens.some((tok) => shopLow.includes(tok))) {
-      return { cost: 9000 * kg, label: `ongkir ~${formatRupiah(9000 * kg)}`, needsLocation: false };
+      baseCost = 9000 * kg;
+    } else {
+      const userIsland = detectIsland(targetUserLocation);
+      const shopIsland = detectIsland(shopLocation);
+      if (userIsland && shopIsland && userIsland === shopIsland) {
+        baseCost = 15000 * kg;
+      } else if (userIsland === "maluku_papua" || shopIsland === "maluku_papua") {
+        baseCost = 55000 * kg;
+      }
     }
 
-    const userIsland = detectIsland(targetUserLocation);
-    const shopIsland = detectIsland(shopLocation);
+    if (hasBebasOngkir) {
+      const SUBSIDY_CAP = 20000;
+      const netCost = Math.max(0, baseCost - SUBSIDY_CAP);
+      const label = netCost === 0
+        ? "ongkir ~Rp0 (Bebas Ongkir)"
+        : `ongkir ~${formatRupiah(netCost)} (Subsidi Bebas Ongkir)`;
+      return { cost: netCost, label, needsLocation: false };
+    }
 
-    if (userIsland && shopIsland && userIsland === shopIsland) {
-      return { cost: 15000 * kg, label: `ongkir ~${formatRupiah(15000 * kg)}`, needsLocation: false };
-    }
-    if (userIsland === "maluku_papua" || shopIsland === "maluku_papua") {
-      return { cost: 55000 * kg, label: `ongkir ~${formatRupiah(55000 * kg)}`, needsLocation: false };
-    }
-    return { cost: 32000 * kg, label: `ongkir ~${formatRupiah(32000 * kg)}`, needsLocation: false };
+    return { cost: baseCost, label: `ongkir ~${formatRupiah(baseCost)}`, needsLocation: false };
   }
 
   function renderApiResults(container, data, fromSessionCache) {
     const parts = [];
+    if (data.meta?.corrected_query) {
+      parts.push(
+        `<div class="query-meta" style="color:#1d4ed8;">Koreksi otomatis: <b>${escapeHtml(data.meta.corrected_query)}</b></div>`
+      );
+    }
     if (data.meta?.relaxed_query) {
       parts.push(
         `<div class="query-meta" style="color:#047857;">Pencarian diperluas otomatis ke: <b>${escapeHtml(data.meta.relaxed_query)}</b></div>`

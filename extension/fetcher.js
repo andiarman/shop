@@ -60,7 +60,14 @@ async function fetchGql(operationName, bodyPayload) {
 }
 
 export function mapSearchV5Products(products) {
-  return products
+  let adsFiltered = 0;
+  const organic = products.filter((p) => {
+    const isAd = Boolean(p?.ads?.id || p?.ads?.productClickURL);
+    if (isAd) adsFiltered += 1;
+    return !isAd;
+  });
+
+  const items = organic
     .slice(0, 15)
     .map((p) => {
       const price = parseIdr(p.price?.number ?? p.price?.text ?? p.price);
@@ -121,12 +128,14 @@ export function mapSearchV5Products(products) {
       };
     })
     .filter((item) => item.title && item.price > 0 && item.url);
+
+  return { items, adsFiltered };
 }
 
 /**
- * Search Tokopedia via GraphQL SearchProductV5Query (top 15 products, credentials: omit).
+ * Search Tokopedia via GraphQL SearchProductV5Query (returns { items, adsFiltered }, credentials: omit).
  */
-export async function searchTokopedia(query) {
+export async function searchTokopediaWithMeta(query) {
   const gqlQuery = `
     query SearchProductV5Query($params: String!) {
       searchProductV5(params: $params) {
@@ -136,6 +145,10 @@ export async function searchTokopedia(query) {
             name
             url
             rating
+            ads {
+              id
+              productClickURL
+            }
             mediaURL {
               image
             }
@@ -194,6 +207,14 @@ export async function searchTokopedia(query) {
   }
 
   return mapSearchV5Products(products);
+}
+
+/**
+ * Search Tokopedia via GraphQL SearchProductV5Query (top 15 organic products, credentials: omit).
+ */
+export async function searchTokopedia(query) {
+  const { items } = await searchTokopediaWithMeta(query);
+  return items;
 }
 
 /**
