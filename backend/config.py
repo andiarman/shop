@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     timeout_scraper_seconds: float = 18.0
 
     # Rate limiting (requests per minute per API key)
-    rate_limit_per_minute: int = 30
+    rate_limit_per_minute: int = 20
 
     # Affiliate credentials
     shopee_affiliate_app_id: str = ""

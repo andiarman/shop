@@ -585,6 +585,8 @@
       .map((item) => {
         const mpClass = `mp-${escapeHtml(item.marketplace)}`;
         const official = item.is_official ? `<span class="official-tag">✓ Official</span>` : "";
+        const matchPct = Math.round((Number(item.match_confidence) || 0) * 100);
+        const matchBadge = matchPct > 0 ? `<span class="shop-meta">Cocok ${matchPct}%</span>` : "";
         const discount = item.discount_percent > 0 ? ` (-${item.discount_percent}%)` : "";
         const shopMeta = item.shop_location
           ? `${item.shop_name} • ${item.shop_location}`
@@ -592,8 +594,11 @@
         return `
           <a class="result-item" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">
             <div class="result-top">
-              <span class="mp-badge ${mpClass}">${escapeHtml(item.marketplace)}</span>
-              ${official}
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span class="mp-badge ${mpClass}">${escapeHtml(item.marketplace)}</span>
+                ${official}
+              </div>
+              ${matchBadge}
             </div>
             <div class="result-title">${escapeHtml(item.title)}</div>
             <div class="result-bottom">

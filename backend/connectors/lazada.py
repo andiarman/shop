@@ -48,6 +48,22 @@ class LazadaConnector(BaseConnector):
                 url=f"https://www.lazada.co.id/catalog/?q={encoded_q}&sort=priceasc",
                 image_url="https://lzd-img-global.slatic.net/g/p/mock-seller.jpg",
             ),
+            # Deliberate capacity mismatch trap to test Hard-Spec Extractor
+            ProductCandidate(
+                id="lazada_trap_303",
+                marketplace="lazada",
+                title=f"{query} 64GB 500ml Varian Hemat",
+                price=int(base_price * 0.85),
+                original_price=base_price,
+                discount_percent=15,
+                shop_name="Gudang Varian ID",
+                shop_location="Surabaya",
+                is_official=False,
+                rating=4.5,
+                sold_count=90,
+                url=f"https://www.lazada.co.id/catalog/?q={encoded_q}",
+                image_url="https://lzd-img-global.slatic.net/g/p/mock-trap.jpg",
+            ),
         ]
 
     async def _search_affiliate(self, query: str, anchor_price: int) -> list[ProductCandidate]:
