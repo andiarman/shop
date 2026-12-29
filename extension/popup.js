@@ -1,8 +1,6 @@
-// CekHarga ID — Popup Controller (popup.js)
+// CekHarga ID — Standalone Popup Controller (extension/popup.js)
 
 const DEFAULT_SETTINGS = {
-  backendUrl: "http://localhost:8000",
-  apiKey: "",
   userLocation: "",
   githubRepo: "andiarman/shop"
 };
@@ -13,8 +11,6 @@ function formatRupiah(amount) {
 
 document.addEventListener("DOMContentLoaded", async () => {
   const versionEl = document.getElementById("ext-version");
-  const backendUrlInput = document.getElementById("backend-url");
-  const apiKeyInput = document.getElementById("api-key");
   const userLocationInput = document.getElementById("user-location");
   const githubRepoInput = document.getElementById("github-repo");
   const saveBtn = document.getElementById("save-btn");
@@ -31,20 +27,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   versionEl.textContent = `v${manifest.version}`;
 
   const stored = await chrome.storage.sync.get(DEFAULT_SETTINGS);
-  backendUrlInput.value = stored.backendUrl || DEFAULT_SETTINGS.backendUrl;
-  apiKeyInput.value = stored.apiKey || "";
   userLocationInput.value = stored.userLocation || "";
   githubRepoInput.value = stored.githubRepo || DEFAULT_SETTINGS.githubRepo;
-
-  function setSaveStatus(msg, isError = false) {
-    saveStatus.textContent = msg;
-    saveStatus.classList.toggle("error", isError);
-    if (!isError && msg) {
-      setTimeout(() => {
-        saveStatus.textContent = "";
-      }, 2500);
-    }
-  }
 
   function renderUpdateState(res) {
     if (!res || !res.ok) return;
@@ -59,7 +43,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function renderWatchlist(items) {
     if (!Array.isArray(items) || items.length === 0) {
-      watchlistList.innerHTML = `<div class="watch-meta">Belum ada produk dipantau. Klik "Pantau Harga" di halaman produk.</div>`;
+      watchlistList.innerHTML = `<div class="watch-meta">Belum ada produk dipantau. Klik "Pantau" di halaman produk.</div>`;
       return;
     }
     watchlistList.innerHTML = "";
@@ -102,27 +86,14 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   saveBtn.addEventListener("click", async () => {
-    const backendUrl = backendUrlInput.value.trim().replace(/\/+$/, "");
-    const apiKey = apiKeyInput.value.trim();
     const userLocation = userLocationInput.value.trim();
-    const githubRepo = githubRepoInput.value.trim();
+    const githubRepo = githubRepoInput.value.trim() || DEFAULT_SETTINGS.githubRepo;
 
-    if (backendUrl.startsWith("https://")) {
-      try {
-        const originPattern = `${new URL(backendUrl).origin}/*`;
-        const granted = await chrome.permissions.request({ origins: [originPattern] });
-        if (!granted) {
-          setSaveStatus("Izin akses domain HTTPS ditolak. Pengaturan tidak disimpan.", true);
-          return;
-        }
-      } catch {
-        setSaveStatus("Format Backend URL HTTPS tidak valid.", true);
-        return;
-      }
-    }
-
-    await chrome.storage.sync.set({ backendUrl, apiKey, userLocation, githubRepo });
-    setSaveStatus("Pengaturan tersimpan.");
+    await chrome.storage.sync.set({ userLocation, githubRepo });
+    saveStatus.textContent = "Pengaturan tersimpan.";
+    setTimeout(() => {
+      saveStatus.textContent = "";
+    }, 2500);
   });
 
   checkUpdateBtn.addEventListener("click", () => {

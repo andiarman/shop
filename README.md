@@ -1,75 +1,51 @@
-# CekHarga ID — Monorepo (Extension MV3 + FastAPI AI Aggregator)
+# CekHarga ID — Ekstensi Pembanding Harga Marketplace (100% Standalone MV3)
 
-**CekHarga ID** adalah sistem pembanding harga otomatis untuk ekosistem e-commerce Indonesia (**Tokopedia / TikTok Shop**, **Shopee**, dan **Lazada**) yang terdiri dari ekstensi browser **Chrome/Brave (Manifest V3)**, backend **FastAPI (Python 3.12+)**, dan otomatisasi **GitHub Actions**.
-
----
-
-## 1. Ringkasan Riset Teknologi 2026
-
-| Komponen | Standar 2026 yang Digunakan | Alasan Teknis |
-| :--- | :--- | :--- |
-| **Extension State** | `chrome.storage.session` + `chrome.storage.sync` + `chrome.storage.local` | Service Worker MV3 mati setelah ~30 detik idle; `Map` di RAM akan hilang, sehingga cache hasil per query wajib memakai `chrome.storage.session`. |
-| **Extension UI** | Vanilla JS (ES6+) + Shadow DOM (`mode: "open"`) | Tanpa build step (langsung *Load Unpacked* di Brave/Chrome), kebal CSS marketplace, dan tidak terblokir Brave Shields. |
-| **Backend & Cache** | Python 3.12+, FastAPI, `httpx`, `upstash-redis` | HTTP REST client Upstash Redis cocok untuk container serverless (Fly.io/Railway/Koyeb) tanpa overhead TCP pool. |
-| **Product Matching** | `rapidfuzz` (C++ Python) + 4-Layer Deterministic Matcher (`backend/matcher.py`) | 100% tanpa AI API (biaya Rp0, latensi < 2 ms): *Negative Keyword Gate*, *Hard-Spec & Model Code Extractor*, *Anchor-Price Filter* (40%–160%), dan *Weighted Fuzzy Scoring*. |
-| **Data Marketplace 2026** | Shopee Affiliate GraphQL (`productOfferV2`), Tokopedia–TikTok Shop Partner API, Lazada Open Platform (`LazOP`), plus fallback scraper/Mode Cepat | Shopee menerapkan *hard login-wall* pada halaman pencarian web, sehingga backend memprioritaskan `affiliate` dan ekstensi menyediakan **Mode Cepat** berbasis session browser user. |
-| **GitHub Release CI/CD** | `actions/checkout@v4` + `softprops/action-gh-release@v3` (Node 24 runtime) | Validasi `manifest.json` otomatis, zip `/extension`, dan rilis saat tag `v*` di-push. |
+**CekHarga ID** adalah ekstensi Chrome/Brave (Manifest V3) **100% Standalone** (tanpa backend, tanpa server, tanpa API Key, dan tanpa AI API) untuk membandingkan harga produk termurah di **Tokopedia (termasuk TikTok Shop)**, **Shopee**, dan **Lazada** langsung di dalam browser Anda.
 
 ---
 
-## 2. Struktur Folder Monorepo
+## 1. Arsitektur 100% Standalone
+
+- **Zero-Backend & Zero-API-Key:** Seluruh pencarian marketplace (`extension/fetcher.js`) dan pencocokan produk (`extension/matcher.js`) berjalan langsung di dalam Service Worker MV3 menggunakan `host_permissions` dan sesi login browser user (`credentials: "include"`).
+- **4-Layer Zero-AI Deterministic Matcher (`extension/matcher.js`):**
+  1. **Anchor-Price Filter (40%–160%):** Membuang outlier harga ekstrem terhadap harga varian aktif di PDP.
+  2. **Negative Keyword Gate:** Menolak aksesoris, casing, tempered glass, dus kosong, barang bekas/second, dan DP.
+  3. **Unit Equivalence, Variant Tier & Multi-Pack Guard:** Menyamakan `1kg == 1000g`, `1l == 1000ml`, `1tb == 1000gb`; memisahkan varian (`R50i` vs `R50i NC`, `Pro` vs reguler); serta menolak jebakan multi-pack/bundling (`2pcs`, `isi 3`, `bundling`).
+  4. **Pure JS Fuzzy Scoring:** `tokenSetRatio` (65%) + `tokenSortRatio` (35%) + bonus kode model + kedekatan harga (`>= 0.65`).
+- **Ketahanan & Fitur Lokal:**
+  - Cache sesi di `chrome.storage.session` (TTL 30 menit) + *in-flight request coalescing*.
+  - *Circuit Breaker* per marketplace (3x gagal -> skip 5 menit).
+  - Riwayat harga lokal FIFO maks 500 produk (`chrome.storage.local`) untuk mendeteksi diskon palsu.
+  - Watchlist turun harga (maks 25 item) + `chrome.alarms` tiap 6 jam + `chrome.notifications`.
+  - Remote `selectors.json` dari GitHub (cache 24 jam) + Update Checker GitHub Releases (`andiarman/shop`).
+
+---
+
+## 2. Struktur Folder
 
 ```text
 cekharga-id/
 ├── .github/
 │   └── workflows/
-│       └── release-extension.yml      # Validasi manifest, zip & publish ke GitHub Releases
-├── extension/                         # Chrome/Brave Extension (Manifest V3, tanpa bundler)
-│   ├── manifest.json                  # MV3 config, host_permissions, permissions
-│   ├── background.js                  # Service worker: API proxy, session cache, update checker
-│   ├── content.js                     # PDP detector, MutationObserver, title cleaner, Shadow DOM widget
-│   ├── popup.html                     # Pengaturan Backend URL, X-API-Key, & status update
-│   └── popup.js                       # Logika simpan settings & badge update GitHub
-├── backend/                           # FastAPI Price Aggregator & AI Matcher (Python 3.12+)
-│   ├── connectors/
-│   │   ├── __init__.py
-│   │   ├── base.py                    # Kontrak BaseConnector & model ProductCandidate
-│   │   ├── tokopedia.py               # Connector Tokopedia / TikTok Shop (mock/affiliate/scraper)
-│   │   ├── shopee.py                  # Connector Shopee (mock/affiliate productOfferV2/scraper)
-│   │   └── lazada.py                  # Connector Lazada (mock/affiliate LazOP/scraper)
-│   ├── main.py                        # FastAPI app, CORSMiddleware regex, X-API-Key, /api/compare
-│   ├── config.py                      # Environment settings (Pydantic Settings)
-│   ├── cache.py                       # Upstash Redis async/REST cache (TTL 3 jam)
-│   ├── matcher.py                     # Anchor-Price Filter (40%-160%) + 4-Layer Deterministic Matcher
-│   ├── requirements.txt               # Dependencies Python 3.12+
-│   ├── Dockerfile                     # Siap auto-deploy ke Fly.io / Railway / Koyeb
-│   └── .env.example                   # Template environment variables
-├── docs/
-│   └── API_CONTRACT.md                # Spesifikasi kontrak JSON Request/Response
+│       └── release-extension.yml   # Validasi manifest.json & rilis .zip otomatis
+├── extension/
+│   ├── manifest.json               # MV3 config & host_permissions marketplace
+│   ├── fetcher.js                  # Direct fetcher Tokopedia GraphQL, Lazada AJAX, Shopee v4
+│   ├── matcher.js                  # Pure JS 4-Layer Zero-AI Deterministic Matcher
+│   ├── background.js               # Service Worker: cache, circuit breaker, history, watchlist
+│   ├── content.js                  # PDP detector, active variant price, Shadow DOM widget
+│   ├── selectors.json              # Remote DOM selector fallback via GitHub
+│   ├── popup.html                  # Pengaturan lokasi, GitHub repo, & daftar pantauan
+│   └── popup.js                    # Controller popup pengaturan & watchlist
 ├── .gitignore
 └── README.md
 ```
 
 ---
 
-## 3. Alur GitHub <> Extension (CI/CD & Auto-Update Check)
+## 3. Cara Memasang di Brave / Chrome Browser
 
-1. **Developer menaikkan versi** di `extension/manifest.json` (misal `"version": "1.1.0"`).
-2. **Push tag Git:**
-   ```bash
-   git tag v1.1.0
-   git push origin v1.1.0
-   ```
-3. **GitHub Actions (`.github/workflows/release-extension.yml`)** berjalan otomatis:
-   - Memvalidasi bahwa `extension/manifest.json` valid, `manifest_version === 3`, dan `version` sama dengan tag `v1.1.0`.
-   - Mengompresi isi folder `extension/` menjadi `cekharga-extension-v1.1.0.zip`.
-   - Membuat **GitHub Release** baru dan melampirkan file `.zip` tersebut.
-4. **Update Checker di `background.js`:**
-   - Mengecek `https://api.github.com/repos/{OWNER}/{REPO}/releases/latest` (di-cache 24 jam di `chrome.storage.local`).
-   - Jika `tag_name` terbaru lebih tinggi dari `chrome.runtime.getManifest().version`, ekstensi menampilkan badge `NEW` pada ikon ekstensi dan tombol unduh di `popup.html`.
-
----
-
-## 4. Kontrak API
-
-Lihat detail lengkap skema Request/Response JSON pada [docs/API_CONTRACT.md](./docs/API_CONTRACT.md).
+1. Buka `brave://extensions` (atau `chrome://extensions`).
+2. Aktifkan **Developer mode** di pojok kanan atas.
+3. Klik **Load unpacked**, lalu pilih folder `extension/` dari repository ini.
+4. Buka halaman produk (PDP) di **Tokopedia**, **Shopee**, atau **Lazada** — widget **CekHarga ID** langsung bekerja otomatis tanpa konfigurasi server atau kunci API apa pun.

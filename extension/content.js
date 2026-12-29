@@ -686,7 +686,7 @@
           </div>
 
           <div class="section-row">
-            <div class="section-label">Live API</div>
+            <div class="section-label">Hasil Otomatis</div>
             <div class="controls-right">
               <button class="chip-toggle" id="official-filter-btn">Official / Mall Saja</button>
               <div class="sort-toggle">
@@ -926,7 +926,7 @@
     slowTimerId = setTimeout(() => {
       const msgEl = shadow.getElementById("loading-msg");
       if (msgEl) {
-        msgEl.textContent = "Menghubungkan server...";
+        msgEl.textContent = "Mengambil data dari marketplace...";
       }
     }, LOADING_SLOW_THRESHOLD_MS);
 
@@ -951,8 +951,7 @@
         }
 
         if (!res.ok) {
-          const cssClass = res.needsConfig ? "status-warn" : "status-err";
-          container.innerHTML = `<div class="status-box ${cssClass}">${escapeHtml(res.error)}</div>`;
+          container.innerHTML = `<div class="status-box status-err">${escapeHtml(res.error)}</div>`;
           return;
         }
 

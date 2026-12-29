@@ -1,9 +1,10 @@
-// CekHarga ID — MV3 Service Worker (background.js)
-// Session cache, remote selectors, price history (FIFO), watchlist & notifications
+// CekHarga ID — Standalone MV3 Service Worker (extension/background.js)
+// Direct marketplace fetching + Pure JS 4-Layer Matcher + Circuit Breaker + Coalescing + History + Watchlist
+
+import { searchLazada, searchShopee, searchTokopedia } from "./fetcher.js";
+import { matchProductsWithTelemetry } from "./matcher.js";
 
 const DEFAULT_SETTINGS = {
-  backendUrl: "http://localhost:8000",
-  apiKey: "",
   userLocation: "",
   githubRepo: "andiarman/shop"
 };
@@ -12,6 +13,8 @@ const SESSION_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const UPDATE_CHECK_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const SELECTORS_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const PRICE_SNAPSHOT_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const CIRCUIT_FAILURE_THRESHOLD = 3;
+const CIRCUIT_RECOVERY_MS = 5 * 60 * 1000; // 5 minutes
 
 const UPDATE_ALARM_NAME = "cekharga_daily_update_check";
 const WATCHLIST_ALARM_NAME = "cekharga_watchlist_check";
@@ -42,6 +45,55 @@ const FALLBACK_SELECTORS = {
   }
 };
 
+// In-flight request coalescing & in-memory Circuit Breaker per marketplace
+const inFlightRequests = new Map();
+const circuitState = {
+  tokopedia: { failures: 0, openedAt: 0, halfOpenInFlight: false },
+  shopee: { failures: 0, openedAt: 0, halfOpenInFlight: false },
+  lazada: { failures: 0, openedAt: 0, halfOpenInFlight: false }
+};
+
+function getCircuitStatus(mp) {
+  const entry = circuitState[mp];
+  if (!entry || entry.openedAt === 0) return "CLOSED";
+  if (Date.now() - entry.openedAt >= CIRCUIT_RECOVERY_MS) return "HALF_OPEN";
+  return "OPEN";
+}
+
+function allowCircuitRequest(mp) {
+  const status = getCircuitStatus(mp);
+  if (status === "CLOSED") return true;
+  if (status === "OPEN") return false;
+  const entry = circuitState[mp];
+  if (entry.halfOpenInFlight) return false;
+  entry.halfOpenInFlight = true;
+  return true;
+}
+
+function recordCircuitSuccess(mp) {
+  const entry = circuitState[mp];
+  if (!entry) return;
+  entry.failures = 0;
+  entry.openedAt = 0;
+  entry.halfOpenInFlight = false;
+}
+
+function recordCircuitFailure(mp) {
+  const entry = circuitState[mp];
+  if (!entry) return;
+  const status = getCircuitStatus(mp);
+  entry.halfOpenInFlight = false;
+  if (status === "HALF_OPEN") {
+    entry.failures = CIRCUIT_FAILURE_THRESHOLD;
+    entry.openedAt = Date.now();
+    return;
+  }
+  entry.failures += 1;
+  if (entry.failures >= CIRCUIT_FAILURE_THRESHOLD) {
+    entry.openedAt = Date.now();
+  }
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -71,8 +123,6 @@ function normalizeProductUrl(rawUrl) {
 async function getSettings() {
   const stored = await chrome.storage.sync.get(DEFAULT_SETTINGS);
   return {
-    backendUrl: (stored.backendUrl || DEFAULT_SETTINGS.backendUrl).replace(/\/+$/, ""),
-    apiKey: (stored.apiKey || "").trim(),
     userLocation: (stored.userLocation || "").trim(),
     githubRepo: (stored.githubRepo || DEFAULT_SETTINGS.githubRepo).trim()
   };
@@ -103,18 +153,88 @@ async function setSessionCache(key, data) {
   });
 }
 
-async function handleComparePrices({ query, source, currentPrice }, bypassSessionCache = false) {
-  const settings = await getSettings();
+/**
+ * Execute parallel marketplace fetch + Pure JS Deterministic Matcher with coalescing & circuit breaker.
+ */
+async function executeStandaloneCompare(query, source, currentPrice, cacheKey) {
+  const started = Date.now();
+  const fetchers = [
+    { marketplace: "tokopedia", fn: searchTokopedia },
+    { marketplace: "shopee", fn: searchShopee },
+    { marketplace: "lazada", fn: searchLazada }
+  ];
 
-  if (!settings.backendUrl || !settings.apiKey) {
+  const activeFetchers = [];
+  const failedSources = [];
+
+  for (const item of fetchers) {
+    if (allowCircuitRequest(item.marketplace)) {
+      activeFetchers.push(item);
+    } else {
+      failedSources.push(`${item.marketplace}:circuit_open`);
+    }
+  }
+
+  const settled = await Promise.allSettled(
+    activeFetchers.map((item) => item.fn(query))
+  );
+
+  const rawCandidates = [];
+  settled.forEach((outcome, idx) => {
+    const mp = activeFetchers[idx].marketplace;
+    if (outcome.status === "fulfilled" && Array.isArray(outcome.value)) {
+      recordCircuitSuccess(mp);
+      rawCandidates.push(...outcome.value);
+    } else {
+      recordCircuitFailure(mp);
+      failedSources.push(mp);
+    }
+  });
+
+  const { results, anchorPrice, filter_stats } = matchProductsWithTelemetry(
+    query,
+    rawCandidates,
+    Number(currentPrice) || 0
+  );
+
+  const data = {
+    query,
+    source,
+    anchor_price: anchorPrice,
+    cached: false,
+    partial: failedSources.length > 0,
+    failed_sources: failedSources,
+    results,
+    meta: {
+      total_candidates: rawCandidates.length,
+      after_anchor_filter: rawCandidates.length - filter_stats.dropped_anchor,
+      after_match: results.length,
+      elapsed_ms: Date.now() - started,
+      filter_stats
+    }
+  };
+
+  if (!data.partial && data.results.length > 0) {
+    await setSessionCache(cacheKey, data);
+  }
+
+  return {
+    ok: true,
+    fromSessionCache: false,
+    data
+  };
+}
+
+async function handleComparePrices({ query, source, currentPrice }, bypassSessionCache = false) {
+  const cleanQuery = String(query || "").trim();
+  if (cleanQuery.length < 2) {
     return {
       ok: false,
-      needsConfig: true,
-      error: "Backend URL atau X-API-Key belum diisi di pengaturan ekstensi."
+      error: "Kata kunci produk terlalu pendek."
     };
   }
 
-  const cacheKey = makeCacheKey(source, query, currentPrice);
+  const cacheKey = makeCacheKey(source, cleanQuery, currentPrice);
   if (!bypassSessionCache) {
     const cachedData = await getSessionCache(cacheKey);
     if (cachedData) {
@@ -126,62 +246,17 @@ async function handleComparePrices({ query, source, currentPrice }, bypassSessio
     }
   }
 
-  const params = new URLSearchParams({
-    q: query,
-    source,
-    current_price: String(Math.max(0, Math.round(Number(currentPrice) || 0)))
-  });
+  if (inFlightRequests.has(cacheKey)) {
+    return await inFlightRequests.get(cacheKey);
+  }
 
-  const endpoint = `${settings.backendUrl}/api/compare?${params.toString()}`;
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 25000);
-
-  try {
-    const response = await fetch(endpoint, {
-      method: "GET",
-      headers: {
-        "Accept": "application/json",
-        "X-API-Key": settings.apiKey
-      },
-      signal: controller.signal
+  const promise = executeStandaloneCompare(cleanQuery, source, currentPrice, cacheKey)
+    .finally(() => {
+      inFlightRequests.delete(cacheKey);
     });
 
-    clearTimeout(timeoutId);
-
-    if (response.status === 401 || response.status === 403) {
-      return {
-        ok: false,
-        authError: true,
-        error: "X-API-Key tidak valid atau ditolak oleh server."
-      };
-    }
-
-    if (!response.ok) {
-      const errText = await response.text().catch(() => "");
-      return {
-        ok: false,
-        error: `Server mengembalikan status ${response.status}${errText ? `: ${errText.slice(0, 120)}` : ""}`
-      };
-    }
-
-    const data = await response.json();
-    await setSessionCache(cacheKey, data);
-
-    return {
-      ok: true,
-      fromSessionCache: false,
-      data
-    };
-  } catch (err) {
-    clearTimeout(timeoutId);
-    const isTimeout = err && err.name === "AbortError";
-    return {
-      ok: false,
-      error: isTimeout
-        ? "Koneksi ke server melebihi batas waktu (timeout)."
-        : `Gagal terhubung ke backend: ${err?.message || "Network error"}`
-    };
-  }
+  inFlightRequests.set(cacheKey, promise);
+  return await promise;
 }
 
 async function handleQuickCompare({ query, marketplaces }) {
@@ -208,9 +283,6 @@ async function handleQuickCompare({ query, marketplaces }) {
   return { ok: true, opened };
 }
 
-/**
- * Record local price snapshot (FIFO max 500 products, max 30 points/product) & detect fake discounts.
- */
 async function recordPriceSnapshot({ url, title, price, marketplace }) {
   const numericPrice = Math.round(Number(price) || 0);
   if (!url || numericPrice <= 0) {
@@ -227,7 +299,6 @@ async function recordPriceSnapshot({ url, title, price, marketplace }) {
 
   if (idx >= 0) {
     entry = history[idx];
-    // Move to end for FIFO recency order
     history.splice(idx, 1);
   } else {
     entry = {
@@ -279,9 +350,6 @@ async function recordPriceSnapshot({ url, title, price, marketplace }) {
   };
 }
 
-/**
- * Watchlist CRUD & 6-hour price drop checker.
- */
 async function getWatchlist() {
   const stored = await chrome.storage.local.get(WATCHLIST_KEY);
   return Array.isArray(stored[WATCHLIST_KEY]) ? stored[WATCHLIST_KEY] : [];
@@ -366,7 +434,7 @@ async function runWatchlistCheck() {
     }
 
     if (i < list.length - 1) {
-      await sleep(2000); // 2s delay between items to respect backend rate limit
+      await sleep(2000);
     }
   }
 
@@ -507,7 +575,6 @@ async function getRemoteSelectors(force = false) {
   }
 }
 
-// Notification click handler -> open cheapest product URL
 chrome.notifications.onClicked.addListener(async (notificationId) => {
   const stored = await chrome.storage.local.get(NOTIFICATION_URLS_KEY);
   const map = stored[NOTIFICATION_URLS_KEY] || {};
@@ -520,7 +587,6 @@ chrome.notifications.onClicked.addListener(async (notificationId) => {
   chrome.notifications.clear(notificationId);
 });
 
-// Lifecycle & Alarm listeners
 chrome.runtime.onInstalled.addListener(() => {
   chrome.alarms.create(UPDATE_ALARM_NAME, { periodInMinutes: 60 * 24 });
   chrome.alarms.create(WATCHLIST_ALARM_NAME, { periodInMinutes: 360 });
@@ -542,7 +608,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
-// Message Router
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || typeof message.type !== "string") {
     return false;
