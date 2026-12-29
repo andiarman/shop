@@ -28,5 +28,19 @@
       "urlFilter": "||shopee.co.id/api/v4/",
       "resourceTypes": ["xmlhttprequest"]
     }
+  },
+  {
+    "id": 3,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        { "header": "Referer", "operation": "set", "value": "https://www.lazada.co.id/" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||www.lazada.co.id/catalog/",
+      "resourceTypes": ["xmlhttprequest"]
+    }
   }
 ]

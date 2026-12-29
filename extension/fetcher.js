@@ -31,25 +31,28 @@ async function fetchWithTimeout(url, options = {}) {
 }
 
 /**
- * Search Tokopedia via GraphQL SearchProductQueryV4 (top 15 products).
+ * Search Tokopedia via GraphQL SearchProductV5Query (top 15 products).
  */
 export async function searchTokopedia(query) {
   const gqlQuery = `
-    query SearchProductQueryV4($params: String!) {
-      ace_search_product_v4(params: $params) {
+    query SearchProductV5Query($params: String!) {
+      searchProductV5(params: $params) {
         data {
           products {
             id
             name
             url
             imageUrl
-            price
-            originalPrice
-            discountPercentage
+            price {
+              text
+              number
+              original
+              discountPercentage
+            }
             shop {
               name
               city
-              isOfficial
+              tier
             }
           }
         }
@@ -59,16 +62,18 @@ export async function searchTokopedia(query) {
 
   const params = new URLSearchParams({
     device: "desktop",
-    navsource: "",
-    ob: "23",
+    l_name: "sre",
+    ob: "3",
     page: "1",
     q: query,
     rows: "15",
+    safe_search: "false",
     source: "search",
-    st: "product"
+    st: "product",
+    start: "0"
   }).toString();
 
-  const payload = await fetchWithTimeout("https://gql.tokopedia.com/graphql/SearchProductQueryV4", {
+  const payload = await fetchWithTimeout("https://gql.tokopedia.com/graphql/SearchProductV5Query", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -76,7 +81,7 @@ export async function searchTokopedia(query) {
     },
     body: JSON.stringify([
       {
-        operationName: "SearchProductQueryV4",
+        operationName: "SearchProductV5Query",
         variables: { params },
         query: gqlQuery
       }
@@ -84,26 +89,27 @@ export async function searchTokopedia(query) {
   });
 
   const root = Array.isArray(payload) ? payload[0] : payload;
-  const products = root?.data?.ace_search_product_v4?.data?.products;
+  const products = root?.data?.searchProductV5?.data?.products;
   if (!Array.isArray(products)) {
-    throw new Error("Tokopedia response missing products list");
+    throw new Error("Tokopedia V5 response missing products list");
   }
 
   return products
     .slice(0, 15)
     .map((p) => {
-      const price = parseIdr(p.price);
-      const originalPrice = parseIdr(p.originalPrice) || price;
+      const price = parseIdr(p.price?.number ?? p.price?.text ?? p.price);
+      const originalPrice = parseIdr(p.price?.original) || price;
+      const tier = Number(p.shop?.tier || 0);
       return {
         id: `tokped_${p.id}`,
         marketplace: "tokopedia",
         title: String(p.name || "").trim(),
         price,
         original_price: originalPrice,
-        discount_percent: Number(p.discountPercentage) || 0,
+        discount_percent: Number(p.price?.discountPercentage) || 0,
         shop_name: String(p.shop?.name || "Tokopedia Seller").trim(),
         shop_location: String(p.shop?.city || "").trim(),
-        is_official: Boolean(p.shop?.isOfficial),
+        is_official: tier >= 3,
         url: String(p.url || "").trim(),
         image_url: String(p.imageUrl || "").trim()
       };

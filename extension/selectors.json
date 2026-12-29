@@ -12,6 +12,8 @@
       ".price"
     ],
     "variant_label": [
+      "[data-testid=\"pdpVariantTitle#0\"]",
+      "[data-testid=\"btnVariantChipActiveSelected\"]",
       "[data-testid=\"lblPDPSelectedVariant\"]",
       "[data-testid=\"pdpVariantContainer\"] [aria-checked=\"true\"]"
     ]

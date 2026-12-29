@@ -8,8 +8,8 @@
   const DEFAULT_SELECTORS = {
     tokopedia: {
       title: ['[data-testid="lblPDPDetailProductName"]', "h1"],
-      active_price: ['[data-testid="lblPDPDetailProductPrice"]'],
-      variant_label: ['[data-testid="lblPDPSelectedVariant"]']
+      active_price: ['[data-testid="lblPDPDetailProductPrice"]', '[data-testid="pdpProductPrice"]'],
+      variant_label: ['[data-testid="pdpVariantTitle#0"]', '[data-testid="btnVariantChipActiveSelected"]']
     },
     shopee: {
       title: ["h1", '[data-sqe="name"]', ".attM6y"],
