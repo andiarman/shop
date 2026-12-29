@@ -1,8 +1,12 @@
 // CekHarga ID — Tokopedia-Only MV3 Service Worker (extension/background.js)
 // Direct Tokopedia SearchProductV5Query + Pure JS 4-Layer Matcher + Session Cache + Watchlist
 
-import { searchTokopedia } from "./fetcher.js";
-import { matchProductsWithTelemetry } from "./matcher.js";
+import {
+  fetchTokopediaProductDetail,
+  fetchTokopediaReviews,
+  searchTokopedia
+} from "./fetcher.js";
+import { analyzeProductTrust, matchProductsWithTelemetry } from "./matcher.js";
 
 const EDGE_WORKER_URL = "https://cekharga-id-edge.workers.dev";
 const GITHUB_REPO = "andiarman/shop";
@@ -566,6 +570,44 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
+async function handleGetProductIntelligence({ candidate, preFetchedDetail, preFetchedReviews }) {
+  const pid = String(candidate?.product_id || candidate?.id || "").replace(/^tokped_/, "");
+  if (!pid && !candidate?.url) {
+    return { ok: false, error: "ID/URL produk tidak tersedia." };
+  }
+
+  const cacheKey = `intel:${pid || normalizeProductUrl(candidate.url)}`;
+  const cached = await getSessionCache(cacheKey);
+  if (cached) {
+    return { ok: true, fromSessionCache: true, data: cached };
+  }
+
+  try {
+    let detail = preFetchedDetail;
+    let reviews = preFetchedReviews;
+
+    if (!detail && candidate?.url) {
+      detail = await fetchTokopediaProductDetail(candidate.url);
+    }
+    const targetPid = pid || detail?.productId || "";
+    if (!reviews && targetPid) {
+      reviews = await fetchTokopediaReviews(targetPid);
+    }
+
+    const trust = analyzeProductTrust(candidate, detail || {}, reviews || {});
+    const data = {
+      detail: detail || { variants: [], txStats: {} },
+      reviews: reviews || { ratingScore: 0, totalReviews: 0, distribution: {}, negativeReviews: [], positiveReviews: [] },
+      trust
+    };
+
+    await setSessionCache(cacheKey, data);
+    return { ok: true, fromSessionCache: false, data };
+  } catch (err) {
+    return { ok: false, error: err?.message || "Gagal memuat detail varian & ulasan." };
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || typeof message.type !== "string") {
     return false;
@@ -613,6 +655,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === "REMOVE_WATCHLIST") {
     removeWatchlistItem(message.id).then(sendResponse);
+    return true;
+  }
+
+  if (message.type === "GET_PRODUCT_INTELLIGENCE") {
+    handleGetProductIntelligence(message.payload || {}).then(sendResponse);
     return true;
   }
 

@@ -1,29 +1,23 @@
-// CekHarga ID — Content Script (content.js)
-// Fase 6: Price history badge, watchlist inline form, SWR indicator, location/official filters, 1-click copy
+// CekHarga ID — Tokopedia Deep-Comparison & Buyer Intelligence (extension/content.js)
+// SearchProductV5Query + On-Demand Variants/Reviews Accordion + Multi-Chip Filters + Shadow DOM
 
 (() => {
   const HOST_ID = "cekharga-id-shadow-host";
   const LOADING_SLOW_THRESHOLD_MS = 4000;
+
+  const RED_FLAG_KEYWORDS = [
+    "rusak", "palsu", "kw", "beda", "salah kirim", "retur",
+    "pecah", "tidak sesuai", "lama", "batal", "kosong"
+  ];
 
   const DEFAULT_SELECTORS = {
     tokopedia: {
       title: ['[data-testid="lblPDPDetailProductName"]', "h1"],
       active_price: ['[data-testid="lblPDPDetailProductPrice"]', '[data-testid="pdpProductPrice"]'],
       variant_label: ['[data-testid="pdpVariantTitle#0"]', '[data-testid="btnVariantChipActiveSelected"]']
-    },
-    shopee: {
-      title: ["h1", '[data-sqe="name"]', ".attM6y"],
-      active_price: [".pqTWkA", ".G27FPf", '[data-testid="pdp-price"]'],
-      variant_label: [".product-variation--selected"]
-    },
-    lazada: {
-      title: ["h1.pdp-mod-product-badge-title", "h1"],
-      active_price: [".pdp-price_type_normal", ".pdp-product-price span"],
-      variant_label: [".sku-prop-content .sku-variable-name-selected"]
     }
   };
 
-  // Indonesian city/province -> island mapping for client-side shipping proximity badge
   const REGION_ISLAND_MAP = [
     {
       island: "jawa",
@@ -72,11 +66,18 @@
   let slowTimerId = null;
   let debounceTimerId = null;
   let variantClickTimerId = null;
-  let currentSortMode = "cheapest"; // "cheapest" | "best_match"
-  let officialOnly = false;
+  let currentSortMode = "cheapest"; // "cheapest" | "best_selling" | "best_match"
+  const activeFilters = {
+    official: false,
+    pmPro: false,
+    plus: false,
+    freeShipping: false,
+    highRating: false
+  };
   let lastApiResponse = null;
   let lastFromSessionCache = false;
   let currentDisplayedResults = [];
+  const loadedIntelCache = new Map();
   let currentWidgetState = {
     marketplace: null,
     cleanedTitle: "",
@@ -114,25 +115,19 @@
     const low = String(locationStr || "").toLowerCase();
     if (!low) return null;
     for (const group of REGION_ISLAND_MAP) {
-      if (group.keywords.some((kw) => low.includes(kw))) {
-        return group.island;
-      }
+      if (group.keywords.some((kw) => low.includes(kw))) return group.island;
     }
     return null;
   }
 
   function getLocationBadge(shopLocation) {
     if (!userLocation || !shopLocation) return "";
-    const userTokens = userLocation
-      .toLowerCase()
-      .split(/[,.\s]+/)
-      .filter((t) => t.length >= 3);
+    const userTokens = userLocation.toLowerCase().split(/[,.\s]+/).filter((t) => t.length >= 3);
     const shopLow = shopLocation.toLowerCase();
 
     if (userTokens.some((tok) => shopLow.includes(tok))) {
       return `<span class="loc-badge loc-local">Lokal</span>`;
     }
-
     const userIsland = detectIsland(userLocation);
     const shopIsland = detectIsland(shopLocation);
     if (userIsland && shopIsland && userIsland === shopIsland) {
@@ -156,14 +151,11 @@
   }
 
   function detectMarketplace(hostname) {
-    const host = hostname.toLowerCase();
-    if (host.endsWith("tokopedia.com")) return "tokopedia";
-    if (host.endsWith("shopee.co.id")) return "shopee";
-    if (host.endsWith("lazada.co.id")) return "lazada";
-    return null;
+    return hostname.toLowerCase().endsWith("tokopedia.com") ? "tokopedia" : null;
   }
 
   function isProductDetailPage(urlString, marketplace) {
+    if (marketplace !== "tokopedia") return false;
     let url;
     try {
       url = new URL(urlString);
@@ -171,37 +163,21 @@
       return false;
     }
 
-    const path = url.pathname.toLowerCase();
+    const segments = url.pathname.toLowerCase().split("/").filter(Boolean);
+    if (segments.length < 2) return false;
 
-    if (marketplace === "shopee") {
-      return /-i\.\d+\.\d+/.test(path) || /^\/product\/\d+\/\d+/.test(path);
-    }
+    const blockedFirst = new Set([
+      "search", "find", "p", "cart", "checkout", "payment", "promo",
+      "discovery", "user", "order-list", "wishlist", "chat", "inbox",
+      "notifications", "tokopedia-care", "help", "blog", "about",
+      "mitra", "pulsa", "tagihan", "flight", "hotel", "event", "official-store"
+    ]);
+    if (blockedFirst.has(segments[0])) return false;
 
-    if (marketplace === "lazada") {
-      return /^\/products\/.+-i\d+(-s\d+)?\.html/.test(path);
-    }
+    const blockedSecond = new Set(["product", "etalase", "info", "review", "note"]);
+    if (blockedSecond.has(segments[1])) return false;
 
-    if (marketplace === "tokopedia") {
-      const segments = path.split("/").filter(Boolean);
-      if (segments.length < 2) return false;
-
-      const blockedFirstSegments = new Set([
-        "search", "find", "p", "cart", "checkout", "payment", "promo",
-        "discovery", "user", "order-list", "wishlist", "chat", "inbox",
-        "notifications", "tokopedia-care", "help", "blog", "about",
-        "mitra", "pulsa", "tagihan", "flight", "hotel", "event", "official-store"
-      ]);
-      if (blockedFirstSegments.has(segments[0])) return false;
-
-      const blockedSecondSegments = new Set([
-        "product", "etalase", "info", "review", "note"
-      ]);
-      if (blockedSecondSegments.has(segments[1])) return false;
-
-      return true;
-    }
-
-    return false;
+    return true;
   }
 
   function cleanProductTitle(rawTitle) {
@@ -213,10 +189,7 @@
         /\b(bisa cod|bayar di tempat|cod|termurah|promo|diskon|flash sale|best seller|terlaris|ready stock|siap kirim|free ongkir|gratis ongkir|original 100%|100% original|ori|garansi resmi|murah meriah|cuci gudang|special price|harga grosir)\b/gi,
         " "
       )
-      .replace(
-        /\b(untuk|kompatibel|compatible|cocok|buat|dengan|yang|dan|atau|all|size|ukuran|warna)\b/gi,
-        " "
-      )
+      .replace(/\b(untuk|kompatibel|compatible|cocok|buat|dengan|yang|dan|atau|all|size|ukuran|warna)\b/gi, " ")
       .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}★☆✔✓✅🔥⚡💥✨🎁🛒📦]/gu, " ")
       .replace(/[|/\\~•·,]+/g, " ")
       .replace(/\s+/g, " ")
@@ -230,10 +203,19 @@
   }
 
   function parseIdrPrice(text) {
+    if (typeof text === "number" && Number.isFinite(text)) return Math.max(0, Math.round(text));
     if (!text) return 0;
     const digits = String(text).replace(/[^\d]/g, "");
     const value = parseInt(digits, 10);
     return Number.isFinite(value) && value >= 100 ? value : 0;
+  }
+
+  function parseSoldCount(soldText) {
+    const str = String(soldText || "").toLowerCase();
+    const rbMatch = str.match(/([\d.,]+)\s*rb/);
+    if (rbMatch) return Math.round(parseFloat(rbMatch[1].replace(",", ".")) * 1000) || 0;
+    const numMatch = str.match(/(\d+)/);
+    return numMatch ? parseInt(numMatch[1], 10) : 0;
   }
 
   function extractProductInfo(marketplace) {
@@ -264,7 +246,7 @@
 
     if (!rawTitle) {
       rawTitle = document.title
-        .replace(/\|\s*(Tokopedia|Shopee Indonesia|Lazada Indonesia).*$/i, "")
+        .replace(/\|\s*Tokopedia.*$/i, "")
         .replace(/Jual\s+/i, "")
         .trim();
     }
@@ -278,6 +260,23 @@
 
   function formatRupiah(amount) {
     return "Rp" + (Number(amount) || 0).toLocaleString("id-ID");
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function highlightRedFlags(text) {
+    let escaped = escapeHtml(text);
+    for (const kw of RED_FLAG_KEYWORDS) {
+      const regex = new RegExp(`(\\b${kw}\\b)`, "gi");
+      escaped = escaped.replace(regex, `<mark class="flag-mark">$1</mark>`);
+    }
+    return escaped;
   }
 
   function removeWidget() {
@@ -307,26 +306,22 @@
           all: initial;
           font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         }
-        * {
-          box-sizing: border-box;
-        }
+        * { box-sizing: border-box; }
         .card {
-          width: 368px;
-          max-height: 560px;
+          width: 392px;
+          max-height: 600px;
           font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
           background: #ffffff;
           color: #111827;
           border: 1px solid #e5e7eb;
           border-radius: 14px;
-          box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
+          box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
           overflow: hidden;
           display: flex;
           flex-direction: column;
           font-size: 13px;
         }
-        .card.collapsed .body {
-          display: none;
-        }
+        .card.collapsed .body { display: none; }
         .header {
           background: linear-gradient(135deg, #059669, #047857);
           color: #ffffff;
@@ -343,16 +338,8 @@
           align-items: center;
           gap: 6px;
         }
-        .shortcut-hint {
-          font-size: 10px;
-          font-weight: 500;
-          opacity: 0.8;
-        }
-        .header-actions {
-          display: flex;
-          align-items: center;
-          gap: 5px;
-        }
+        .shortcut-hint { font-size: 10px; font-weight: 500; opacity: 0.85; }
+        .header-actions { display: flex; align-items: center; gap: 5px; }
         .icon-btn {
           background: rgba(255, 255, 255, 0.18);
           border: none;
@@ -362,9 +349,7 @@
           font-size: 11px;
           cursor: pointer;
         }
-        .icon-btn:hover {
-          background: rgba(255, 255, 255, 0.3);
-        }
+        .icon-btn:hover { background: rgba(255, 255, 255, 0.3); }
         .history-strip {
           display: none;
           padding: 5px 14px;
@@ -392,10 +377,7 @@
           flex-direction: column;
           gap: 6px;
         }
-        .query-edit-row {
-          display: flex;
-          gap: 6px;
-        }
+        .query-edit-row { display: flex; gap: 6px; }
         .query-input {
           flex: 1;
           padding: 5px 8px;
@@ -407,13 +389,8 @@
           background: #ffffff;
           outline: none;
         }
-        .query-input:focus {
-          border-color: #059669;
-        }
-        .query-meta {
-          color: #6b7280;
-          font-size: 11px;
-        }
+        .query-input:focus { border-color: #059669; }
+        .query-meta { color: #4b5563; font-size: 11px; }
         .watch-form {
           display: none;
           background: #f0fdf4;
@@ -423,24 +400,30 @@
           flex-direction: column;
           gap: 6px;
         }
-        .watch-form.visible {
-          display: flex;
-        }
-        .watch-label {
+        .watch-form.visible { display: flex; }
+        .watch-label { font-size: 11px; font-weight: 600; color: #166534; }
+        .watch-status { font-size: 11px; color: #047857; font-weight: 600; }
+        .btn-row { display: flex; gap: 6px; }
+        .btn {
+          flex: 1;
+          border: 1px solid #d1d5db;
+          background: #ffffff;
+          color: #111827;
+          padding: 6px 8px;
+          border-radius: 8px;
           font-size: 11px;
           font-weight: 600;
-          color: #166534;
+          cursor: pointer;
+          text-align: center;
         }
-        .watch-status {
-          font-size: 11px;
-          color: #047857;
-          font-weight: 600;
+        .btn:hover { background: #f3f4f6; }
+        .btn-primary {
+          background: #047857;
+          color: #ffffff;
+          border-color: #047857;
         }
-        .quick-mode {
-          display: flex;
-          flex-direction: column;
-          gap: 6px;
-        }
+        .btn-primary:hover { background: #065f46; }
+        .btn-compact { flex: 0 0 auto; padding: 5px 10px; }
         .section-row {
           display: flex;
           justify-content: space-between;
@@ -453,15 +436,15 @@
           font-weight: 700;
           text-transform: uppercase;
           letter-spacing: 0.4px;
-          color: #6b7280;
+          color: #4b5563;
         }
-        .controls-right {
+        .filter-chips {
           display: flex;
-          align-items: center;
-          gap: 6px;
+          flex-wrap: wrap;
+          gap: 4px;
         }
         .chip-toggle {
-          font-size: 10px;
+          font-size: 11px;
           font-weight: 600;
           padding: 3px 7px;
           border-radius: 6px;
@@ -472,7 +455,7 @@
         }
         .chip-toggle.active {
           background: #ecfdf5;
-          border-color: #059669;
+          border-color: #047857;
           color: #047857;
         }
         .sort-toggle {
@@ -485,8 +468,8 @@
         .sort-btn {
           border: none;
           background: transparent;
-          color: #6b7280;
-          font-size: 10px;
+          color: #4b5563;
+          font-size: 11px;
           font-weight: 600;
           padding: 3px 7px;
           border-radius: 5px;
@@ -494,40 +477,8 @@
         }
         .sort-btn.active {
           background: #ffffff;
-          color: #059669;
+          color: #047857;
           box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-        }
-        .btn-row {
-          display: flex;
-          gap: 6px;
-        }
-        .btn {
-          flex: 1;
-          border: 1px solid #d1d5db;
-          background: #ffffff;
-          color: #111827;
-          padding: 6px 8px;
-          border-radius: 8px;
-          font-size: 11px;
-          font-weight: 600;
-          cursor: pointer;
-          text-align: center;
-          transition: background 0.15s;
-        }
-        .btn:hover {
-          background: #f3f4f6;
-        }
-        .btn-primary {
-          background: #059669;
-          color: #ffffff;
-          border-color: #059669;
-        }
-        .btn-primary:hover {
-          background: #047857;
-        }
-        .btn-compact {
-          flex: 0 0 auto;
-          padding: 5px 10px;
         }
         .status-box {
           padding: 10px;
@@ -537,117 +488,149 @@
           font-size: 12px;
           text-align: center;
         }
-        .status-warn {
-          background: #fef3c7;
-          color: #92400e;
-          border: 1px solid #fde68a;
-          text-align: left;
-        }
         .status-err {
           background: #fee2e2;
           color: #991b1b;
           border: 1px solid #fecaca;
           text-align: left;
         }
-        .stale-note {
-          font-size: 10px;
-          color: #b45309;
-          background: #fffbeb;
-          border: 1px solid #fde68a;
-          border-radius: 6px;
-          padding: 4px 8px;
-        }
-        .results-list {
-          display: flex;
-          flex-direction: column;
-          gap: 8px;
-        }
-        .result-item {
-          display: flex;
-          flex-direction: column;
-          gap: 4px;
-          padding: 9px 10px;
+        .results-list { display: flex; flex-direction: column; gap: 8px; }
+        .result-card {
           border: 1px solid #e5e7eb;
           border-radius: 10px;
-          text-decoration: none;
-          color: inherit;
-          transition: border-color 0.15s, box-shadow 0.15s;
+          padding: 9px 10px;
+          display: flex;
+          flex-direction: column;
+          gap: 5px;
+          background: #ffffff;
         }
-        .result-item:hover {
-          border-color: #059669;
-          box-shadow: 0 2px 8px rgba(5, 150, 105, 0.12);
+        .result-card:hover {
+          border-color: #047857;
+          box-shadow: 0 2px 8px rgba(4, 120, 87, 0.1);
         }
         .result-top {
           display: flex;
           justify-content: space-between;
           align-items: center;
-          gap: 6px;
+          gap: 4px;
+          flex-wrap: wrap;
         }
-        .mp-badge {
+        .badges-left { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+        .tier-badge {
           font-size: 10px;
           font-weight: 700;
           padding: 2px 6px;
           border-radius: 999px;
-          text-transform: uppercase;
         }
-        .mp-tokopedia { background: #dcfce7; color: #166534; }
-        .mp-shopee { background: #ffedd5; color: #9a3412; }
-        .mp-lazada { background: #dbeafe; color: #1e40af; }
-        .official-tag {
-          font-size: 10px;
-          color: #047857;
-          font-weight: 700;
-        }
-        .result-title {
-          font-size: 12px;
-          font-weight: 500;
+        .tier-official { background: #dcfce7; color: #166534; }
+        .tier-pmpro { background: #ede9fe; color: #5b21b6; }
+        .tier-pm { background: #e0f2fe; color: #075985; }
+        .tier-reg { background: #f3f4f6; color: #4b5563; }
+        .pill-plus { background: #fef3c7; color: #92400e; font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 5px; }
+        .pill-bo { background: #d1fae5; color: #065f46; font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 5px; }
+        .result-link {
+          text-decoration: none;
           color: #1f2937;
+          font-size: 12px;
+          font-weight: 600;
           display: -webkit-box;
           -webkit-line-clamp: 2;
           -webkit-box-orient: vertical;
           overflow: hidden;
         }
-        .result-mid {
-          display: flex;
-          justify-content: space-between;
-          align-items: center;
-          gap: 6px;
-        }
-        .price {
-          font-size: 14px;
-          font-weight: 700;
-          color: #059669;
-        }
+        .result-link:hover { color: #047857; }
+        .result-mid { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+        .price { font-size: 14px; font-weight: 700; color: #047857; }
         .savings-badge {
-          font-size: 10px;
+          font-size: 11px;
           font-weight: 700;
           background: #dcfce7;
           color: #15803d;
           padding: 2px 6px;
           border-radius: 6px;
         }
-        .more-expensive {
-          font-size: 10px;
-          color: #9ca3af;
-        }
+        .more-expensive { font-size: 11px; color: #6b7280; }
         .shop-row {
           display: flex;
           justify-content: space-between;
           align-items: center;
           gap: 6px;
+          flex-wrap: wrap;
         }
-        .shop-meta {
-          font-size: 11px;
-          color: #6b7280;
-        }
-        .loc-badge {
-          font-size: 10px;
-          font-weight: 700;
-          padding: 1px 6px;
-          border-radius: 5px;
-        }
+        .shop-meta { font-size: 11px; color: #4b5563; }
+        .loc-badge { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 5px; }
         .loc-local { background: #dbeafe; color: #1d4ed8; }
         .loc-island { background: #e0e7ff; color: #4338ca; }
+        .card-footer-actions {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          padding-top: 4px;
+          border-top: 1px dashed #e5e7eb;
+        }
+        .intel-btn {
+          background: #f3f4f6;
+          border: 1px solid #d1d5db;
+          color: #1f2937;
+          border-radius: 6px;
+          padding: 4px 8px;
+          font-size: 11px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .intel-btn:hover { background: #e5e7eb; }
+        .intel-panel {
+          display: none;
+          margin-top: 6px;
+          padding: 8px;
+          background: #f9fafb;
+          border: 1px solid #e5e7eb;
+          border-radius: 8px;
+          flex-direction: column;
+          gap: 8px;
+          font-size: 11px;
+        }
+        .intel-panel.open { display: flex; }
+        .trust-banner {
+          padding: 5px 8px;
+          border-radius: 6px;
+          font-weight: 700;
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+        }
+        .trust-safe { background: #dcfce7; color: #166534; }
+        .trust-warning { background: #fef3c7; color: #92400e; }
+        .trust-high_risk { background: #fee2e2; color: #991b1b; }
+        .variant-grid { display: flex; flex-wrap: wrap; gap: 4px; }
+        .variant-chip {
+          background: #ffffff;
+          border: 1px solid #d1d5db;
+          border-radius: 6px;
+          padding: 3px 6px;
+          font-size: 11px;
+        }
+        .variant-chip.oos { opacity: 0.55; text-decoration: line-through; }
+        .rev-tabs { display: flex; gap: 4px; }
+        .rev-tab {
+          flex: 1;
+          border: 1px solid #d1d5db;
+          background: #ffffff;
+          border-radius: 6px;
+          padding: 4px;
+          font-size: 11px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .rev-tab.active { background: #047857; color: #ffffff; border-color: #047857; }
+        .rev-item {
+          background: #ffffff;
+          border: 1px solid #e5e7eb;
+          border-radius: 6px;
+          padding: 6px;
+          line-height: 1.35;
+        }
+        .flag-mark { background: #fecaca; color: #991b1b; padding: 0 2px; border-radius: 3px; font-weight: 700; }
       </style>
       <div class="card" id="card">
         <div class="header" id="header">
@@ -681,23 +664,27 @@
             <div class="query-meta" id="query-meta">-</div>
           </div>
 
-          <div class="quick-mode">
-            <div class="section-label">Mode Cepat (Tab Browser User)</div>
-            <div class="btn-row">
-              <button class="btn btn-primary" id="quick-all-btn">Buka Pencarian Termurah Tokopedia</button>
-            </div>
+          <div class="btn-row">
+            <button class="btn btn-primary" id="quick-all-btn">Buka Pencarian Termurah Tokopedia</button>
+          </div>
+
+          <div class="filter-chips" id="filter-chips">
+            <button class="chip-toggle" data-filter="official">Official</button>
+            <button class="chip-toggle" data-filter="pmPro">PM Pro</button>
+            <button class="chip-toggle" data-filter="plus">PLUS</button>
+            <button class="chip-toggle" data-filter="freeShipping">Bebas Ongkir</button>
+            <button class="chip-toggle" data-filter="highRating">Rating 4.8+</button>
           </div>
 
           <div class="section-row">
-            <div class="section-label">Hasil Otomatis</div>
-            <div class="controls-right">
-              <button class="chip-toggle" id="official-filter-btn">Official / Mall Saja</button>
-              <div class="sort-toggle">
-                <button class="sort-btn active" id="sort-cheapest">Termurah</button>
-                <button class="sort-btn" id="sort-best">Paling Cocok</button>
-              </div>
+            <div class="section-label">Hasil Tokopedia</div>
+            <div class="sort-toggle">
+              <button class="sort-btn active" data-sort="cheapest">Termurah</button>
+              <button class="sort-btn" data-sort="best_selling">Terlaris</button>
+              <button class="sort-btn" data-sort="best_match">Paling Cocok</button>
             </div>
           </div>
+
           <div id="live-container">
             <div class="status-box">Memulai...</div>
           </div>
@@ -717,9 +704,6 @@
     const quickAllBtn = shadow.getElementById("quick-all-btn");
     const queryInput = shadow.getElementById("query-input");
     const researchBtn = shadow.getElementById("research-btn");
-    const sortCheapestBtn = shadow.getElementById("sort-cheapest");
-    const sortBestBtn = shadow.getElementById("sort-best");
-    const officialFilterBtn = shadow.getElementById("official-filter-btn");
 
     toggleBtn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -748,17 +732,15 @@
           payload: {
             url: currentWidgetState.url,
             query: currentWidgetState.cleanedTitle,
-            source: currentWidgetState.marketplace,
+            source: "tokopedia",
             currentPrice: currentWidgetState.currentPrice,
             targetPrice
           }
         },
         (res) => {
-          if (res?.ok) {
-            watchStatus.textContent = `Dipantau! Notifikasi aktif jika <= ${formatRupiah(targetPrice)}.`;
-          } else {
-            watchStatus.textContent = "Gagal menyimpan ke daftar pantauan.";
-          }
+          watchStatus.textContent = res?.ok
+            ? `Dipantau! Notifikasi aktif jika <= ${formatRupiah(targetPrice)}.`
+            : "Gagal menyimpan ke daftar pantauan.";
         }
       );
     });
@@ -776,13 +758,13 @@
       const top3 = currentDisplayedResults.slice(0, 3);
       const lines = [
         `Perbandingan Harga: ${currentWidgetState.cleanedTitle}`,
-        `Harga di halaman ini: ${formatRupiah(currentWidgetState.currentPrice)} (${currentWidgetState.marketplace})`,
+        `Harga di halaman ini: ${formatRupiah(currentWidgetState.currentPrice)} (Tokopedia)`,
         ""
       ];
 
       top3.forEach((item, idx) => {
         const loc = item.shop_location ? ` (${item.shop_location})` : "";
-        lines.push(`${idx + 1}. [${String(item.marketplace).toUpperCase()}] ${formatRupiah(item.price)} - ${item.shop_name}${loc}`);
+        lines.push(`${idx + 1}. [${item.shop_tier_label}] ${formatRupiah(item.price)} - ${item.shop_name}${loc}`);
         lines.push(`   ${item.url}`);
       });
 
@@ -821,48 +803,36 @@
     quickAllBtn.addEventListener("click", () => {
       chrome.runtime.sendMessage({
         type: "OPEN_QUICK_COMPARE",
-        payload: {
-          query: currentWidgetState.cleanedTitle,
-          marketplaces: ["tokopedia"]
-        }
+        payload: { query: currentWidgetState.cleanedTitle, marketplaces: ["tokopedia"] }
       });
     });
 
     const rerenderIfReady = () => {
       if (lastApiResponse) {
-        renderApiResults(
-          shadow.getElementById("live-container"),
-          lastApiResponse,
-          lastFromSessionCache
-        );
+        renderApiResults(shadow.getElementById("live-container"), lastApiResponse, lastFromSessionCache);
       }
     };
 
-    officialFilterBtn.addEventListener("click", () => {
-      officialOnly = !officialOnly;
-      officialFilterBtn.classList.toggle("active", officialOnly);
-      rerenderIfReady();
+    shadow.querySelectorAll("#filter-chips button[data-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.getAttribute("data-filter");
+        activeFilters[key] = !activeFilters[key];
+        btn.classList.toggle("active", activeFilters[key]);
+        rerenderIfReady();
+      });
     });
 
-    const setSortMode = (mode) => {
-      currentSortMode = mode;
-      sortCheapestBtn.classList.toggle("active", mode === "cheapest");
-      sortBestBtn.classList.toggle("active", mode === "best_match");
-      rerenderIfReady();
-    };
-
-    sortCheapestBtn.addEventListener("click", () => setSortMode("cheapest"));
-    sortBestBtn.addEventListener("click", () => setSortMode("best_match"));
+    shadow.querySelectorAll("button[data-sort]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        currentSortMode = btn.getAttribute("data-sort");
+        shadow.querySelectorAll("button[data-sort]").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+        });
+        rerenderIfReady();
+      });
+    });
 
     return shadow;
-  }
-
-  function escapeHtml(str) {
-    return String(str || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
   }
 
   function updatePriceHistoryBadge(shadow) {
@@ -880,7 +850,7 @@
           url: currentWidgetState.url,
           title: currentWidgetState.cleanedTitle,
           price: currentWidgetState.currentPrice,
-          marketplace: currentWidgetState.marketplace
+          marketplace: "tokopedia"
         }
       },
       (res) => {
@@ -903,35 +873,47 @@
     );
   }
 
-  async function fetchTokopediaFromPageContext(query) {
-    if (currentWidgetState.marketplace !== "tokopedia") return null;
+  async function fetchGqlFromPage(operationName, payload) {
+    const controller = new AbortController();
+    const timerId = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(`https://gql.tokopedia.com/graphql/${operationName}`, {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "x-source": "tokopedia-lite"
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+      if (!res.ok) return null;
+      const json = await res.json();
+      return Array.isArray(json) ? json[0] : json;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timerId);
+    }
+  }
 
+  async function fetchTokopediaFromPageContext(query) {
     const gqlQuery = `
       query SearchProductV5Query($params: String!) {
         searchProductV5(params: $params) {
           data {
             products {
-              id
-              name
-              url
-              imageUrl
-              price {
-                text
-                number
-                original
-                discountPercentage
-              }
-              shop {
-                name
-                city
-                tier
-              }
+              id name url imageUrl ratingAverage countReview
+              price { text number original discountPercentage }
+              shop { name city tier }
+              labelGroups { position title type }
+              freeShipping { isFreeShipping }
             }
           }
         }
       }
     `;
-
     const params = new URLSearchParams({
       device: "desktop",
       l_name: "sre",
@@ -945,53 +927,192 @@
       start: "0"
     }).toString();
 
-    const controller = new AbortController();
-    const timerId = setTimeout(() => controller.abort(), 8000);
-    try {
-      const res = await fetch("https://gql.tokopedia.com/graphql/SearchProductV5Query", {
-        method: "POST",
-        credentials: "include",
-        headers: {
-          "Content-Type": "application/json",
-          "Accept": "application/json",
-          "x-source": "tokopedia-lite"
-        },
-        body: JSON.stringify([{
-          operationName: "SearchProductV5Query",
-          variables: { params },
-          query: gqlQuery
-        }]),
-        signal: controller.signal
-      });
-      if (!res.ok) return null;
-      const payload = await res.json();
-      const root = Array.isArray(payload) ? payload[0] : payload;
-      const products = root?.data?.searchProductV5?.data?.products;
-      if (!Array.isArray(products) || products.length === 0) return null;
+    const root = await fetchGqlFromPage("SearchProductV5Query", [
+      { operationName: "SearchProductV5Query", variables: { params }, query: gqlQuery }
+    ]);
 
-      return products.slice(0, 15).map((p) => {
-        const price = parseIdrPrice(p.price?.number ?? p.price?.text ?? p.price);
-        const orig = parseIdrPrice(p.price?.original) || price;
-        const tier = Number(p.shop?.tier || 0);
-        return {
-          id: `tokped_${p.id}`,
-          marketplace: "tokopedia",
-          title: String(p.name || "").trim(),
-          price,
-          original_price: orig,
-          discount_percent: Number(p.price?.discountPercentage) || 0,
-          shop_name: String(p.shop?.name || "Tokopedia Seller").trim(),
-          shop_location: String(p.shop?.city || "").trim(),
-          is_official: tier >= 3,
-          url: String(p.url || "").trim(),
-          image_url: String(p.imageUrl || "").trim()
-        };
-      }).filter((item) => item.title && item.price > 0 && item.url);
+    const products = root?.data?.searchProductV5?.data?.products;
+    if (!Array.isArray(products) || products.length === 0) return null;
+
+    return products.slice(0, 15).map((p) => {
+      const price = parseIdrPrice(p.price?.number ?? p.price?.text ?? p.price);
+      const orig = parseIdrPrice(p.price?.original) || price;
+      const tier = Number(p.shop?.tier || 0);
+      const labels = Array.isArray(p.labelGroups) ? p.labelGroups : [];
+      const isPlus = labels.some((l) => /plus/i.test(`${l.title || ""} ${l.type || ""}`));
+      const isFreeShipping =
+        Boolean(p.freeShipping?.isFreeShipping) ||
+        labels.some((l) => /bebas\s*ongkir|free\s*shipping/i.test(l.title || ""));
+      const soldLabel = labels.find((l) => l.position === "ri_product_credibility" || /terjual/i.test(l.title || ""));
+      const soldText = String(soldLabel?.title || "").trim();
+
+      let shopTierLabel = "Regular";
+      if (tier >= 3) shopTierLabel = "Official";
+      else if (tier === 2) shopTierLabel = "PM PRO";
+      else if (tier === 1) shopTierLabel = "PM";
+
+      return {
+        id: `tokped_${p.id}`,
+        product_id: String(p.id || ""),
+        marketplace: "tokopedia",
+        title: String(p.name || "").trim(),
+        price,
+        original_price: orig,
+        discount_percent: Number(p.price?.discountPercentage) || 0,
+        rating: parseFloat(p.ratingAverage || "0") || 0,
+        review_count: Number(p.countReview) || 0,
+        sold_text: soldText,
+        sold_count: parseSoldCount(soldText),
+        is_plus: isPlus,
+        is_free_shipping: isFreeShipping,
+        shop_name: String(p.shop?.name || "Tokopedia Seller").trim(),
+        shop_location: String(p.shop?.city || "").trim(),
+        shop_tier: tier,
+        shop_tier_label: shopTierLabel,
+        is_official: tier >= 3,
+        is_pm_pro: tier === 2,
+        url: String(p.url || "").trim(),
+        image_url: String(p.imageUrl || "").trim()
+      };
+    }).filter((item) => item.title && item.price > 0 && item.url);
+  }
+
+  async function fetchDetailAndReviewsFromPage(candidate) {
+    let detail = null;
+    let reviews = null;
+
+    try {
+      const parsed = new URL(candidate.url);
+      const segs = parsed.pathname.split("/").filter(Boolean);
+      if (segs.length >= 2) {
+        const pdpQuery = `
+          query PDPGetLayoutQuery($shopDomain: String, $productKey: String, $layoutID: String, $apiVersion: Float) {
+            pdpGetLayout(shopDomain: $shopDomain, productKey: $productKey, layoutID: $layoutID, apiVersion: $apiVersion) {
+              basicInfo {
+                id: productID
+                shopName
+                txStats { countSold itemSoldFmt transactionSuccess transactionReject }
+              }
+              components {
+                data {
+                  ... on ProductVariant {
+                    variants {
+                      name
+                      option { name productID price stock { stock } }
+                    }
+                    children {
+                      productID productName price stock { stock } optionName
+                    }
+                  }
+                }
+              }
+            }
+          }
+        `;
+        const pdpRoot = await fetchGqlFromPage("PDPGetLayoutQuery", [
+          {
+            operationName: "PDPGetLayoutQuery",
+            variables: { shopDomain: segs[0], productKey: segs[1], layoutID: "", apiVersion: 1 },
+            query: pdpQuery
+          }
+        ]);
+        const layout = pdpRoot?.data?.pdpGetLayout;
+        if (layout) {
+          const variants = [];
+          for (const comp of layout.components || []) {
+            for (const d of comp.data || []) {
+              if (Array.isArray(d.children) && d.children.length > 0) {
+                for (const c of d.children) {
+                  const stockNum = Number(c.stock?.stock ?? 0);
+                  variants.push({
+                    name: Array.isArray(c.optionName) ? c.optionName.join(" / ") : String(c.productName || "Varian"),
+                    price: parseIdrPrice(c.price),
+                    stock: stockNum,
+                    isAvailable: stockNum > 0
+                  });
+                }
+              } else if (Array.isArray(d.variants)) {
+                for (const vg of d.variants) {
+                  for (const opt of vg.option || []) {
+                    const stockNum = Number(opt.stock?.stock ?? 0);
+                    variants.push({
+                      name: String(opt.name || vg.name || "Varian"),
+                      price: parseIdrPrice(opt.price),
+                      stock: stockNum,
+                      isAvailable: stockNum > 0
+                    });
+                  }
+                }
+              }
+            }
+          }
+          detail = {
+            productId: String(layout.basicInfo?.id || ""),
+            txStats: layout.basicInfo?.txStats || {},
+            variants
+          };
+        }
+      }
     } catch {
-      return null;
-    } finally {
-      clearTimeout(timerId);
+      // Fallback handled by background.js
     }
+
+    const pid = String(candidate.product_id || detail?.productId || candidate.id || "").replace(/^tokped_/, "");
+    if (pid) {
+      const ratingQ = `
+        query ProductRevGetProductRatingAndTopics($productID: String!) {
+          productrevGetProductRatingAndTopics(productID: $productID) {
+            ratingScore totalRatingCount ratingDistribution { rate count }
+          }
+        }
+      `;
+      const revQ = `
+        query ProductRevGetProductReviewList($productID: String!, $page: Int!, $limit: Int!, $sortBy: String, $filterBy: String) {
+          productrevGetProductReviewList(productID: $productID, page: $page, limit: $limit, sortBy: $sortBy, filterBy: $filterBy) {
+            list { id message rating creationTime variantName user { name } }
+          }
+        }
+      `;
+
+      const [rRes, negRes, posRes] = await Promise.all([
+        fetchGqlFromPage("productRatingAndTopics", [
+          { operationName: "ProductRevGetProductRatingAndTopics", variables: { productID: pid }, query: ratingQ }
+        ]),
+        fetchGqlFromPage("productReviewList", [
+          { operationName: "ProductRevGetProductReviewList", variables: { productID: pid, page: 1, limit: 3, sortBy: "create_time_desc", filterBy: "rating=2,1" }, query: revQ }
+        ]),
+        fetchGqlFromPage("productReviewList", [
+          { operationName: "ProductRevGetProductReviewList", variables: { productID: pid, page: 1, limit: 2, sortBy: "create_time_desc", filterBy: "rating=5" }, query: revQ }
+        ])
+      ]);
+
+      const rData = rRes?.data?.productrevGetProductRatingAndTopics;
+      const distribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+      for (const d of rData?.ratingDistribution || []) {
+        const rate = Number(d.rate);
+        if (rate >= 1 && rate <= 5) distribution[rate] = Number(d.count || 0);
+      }
+      const mapList = (root) =>
+        (root?.data?.productrevGetProductReviewList?.list || []).map((r) => ({
+          id: String(r.id || ""),
+          rating: Number(r.rating || 0),
+          message: String(r.message || "").trim(),
+          variantName: String(r.variantName || "").trim(),
+          userName: String(r.user?.name || "Pembeli").trim()
+        }));
+
+      if (rData || negRes || posRes) {
+        reviews = {
+          ratingScore: parseFloat(rData?.ratingScore || "0") || 0,
+          totalReviews: Number(rData?.totalRatingCount || 0),
+          distribution,
+          negativeReviews: mapList(negRes),
+          positiveReviews: mapList(posRes)
+        };
+      }
+    }
+
+    return { detail, reviews };
   }
 
   async function runLiveCompare(shadow) {
@@ -1006,9 +1127,7 @@
     container.innerHTML = `<div class="status-box" id="loading-msg">Mencari harga termurah Tokopedia...</div>`;
     slowTimerId = setTimeout(() => {
       const msgEl = shadow.getElementById("loading-msg");
-      if (msgEl) {
-        msgEl.textContent = "Mengambil data dari Tokopedia...";
-      }
+      if (msgEl) msgEl.textContent = "Mengambil data dari Tokopedia...";
     }, LOADING_SLOW_THRESHOLD_MS);
 
     const preFetchedCandidates = await fetchTokopediaFromPageContext(currentWidgetState.cleanedTitle);
@@ -1018,7 +1137,7 @@
         type: "COMPARE_PRICES",
         payload: {
           query: currentWidgetState.cleanedTitle,
-          source: currentWidgetState.marketplace,
+          source: "tokopedia",
           currentPrice: currentWidgetState.currentPrice,
           preFetchedCandidates
         }
@@ -1047,114 +1166,203 @@
   }
 
   function renderPriceDiffBadge(itemPrice, anchorPrice) {
-    if (!anchorPrice || anchorPrice <= 0 || !itemPrice || itemPrice <= 0) {
-      return "";
-    }
+    if (!anchorPrice || anchorPrice <= 0 || !itemPrice || itemPrice <= 0) return "";
     const diff = itemPrice - anchorPrice;
     if (diff < 0) {
       const saved = Math.abs(diff);
       const pct = Math.round((saved / anchorPrice) * 100);
       return `<span class="savings-badge">Hemat ${formatRupiah(saved)} (-${pct}%)</span>`;
     }
-    if (diff > 0) {
-      return `<span class="more-expensive">+${formatRupiah(diff)}</span>`;
-    }
+    if (diff > 0) return `<span class="more-expensive">+${formatRupiah(diff)}</span>`;
     return `<span class="more-expensive">Harga sama</span>`;
+  }
+
+  function renderIntelligencePanel(panelEl, candidate, intel) {
+    const { detail, reviews, trust } = intel;
+    const variants = Array.isArray(detail?.variants) ? detail.variants : [];
+    const tx = detail?.txStats || {};
+
+    const variantsHtml = variants.length > 0
+      ? variants.slice(0, 10).map((v) => {
+          const oosClass = v.isAvailable ? "" : "oos";
+          const priceStr = v.price > 0 ? formatRupiah(v.price) : "-";
+          return `<span class="variant-chip ${oosClass}">${escapeHtml(v.name)}: <b>${priceStr}</b>${v.isAvailable ? "" : " (Habis)"}</span>`;
+        }).join("")
+      : `<span class="shop-meta">Produk tunggal / tidak ada varian terpisah.</span>`;
+
+    const soldFmt = tx.itemSoldFmt || (tx.countSold > 0 ? `${tx.countSold}` : candidate.sold_text || "-");
+    const negList = Array.isArray(reviews?.negativeReviews) ? reviews.negativeReviews : [];
+    const posList = Array.isArray(reviews?.positiveReviews) ? reviews.positiveReviews : [];
+
+    const renderReviews = (arr, isNeg) => {
+      if (arr.length === 0) {
+        return `<div class="rev-item">Tidak ada ulasan ${isNeg ? "negatif (1-2★)" : "positif (5★)"} tercatat.</div>`;
+      }
+      return arr.map((r) => `
+        <div class="rev-item">
+          <div><b>${"★".repeat(Math.max(1, r.rating))}</b> • ${escapeHtml(r.userName)}${r.variantName ? ` (${escapeHtml(r.variantName)})` : ""}</div>
+          <div>${isNeg ? highlightRedFlags(r.message || "(Tanpa komentar)") : escapeHtml(r.message || "(Tanpa komentar)")}</div>
+        </div>
+      `).join("");
+    };
+
+    panelEl.innerHTML = `
+      <div class="trust-banner trust-${escapeHtml(trust.status)}">
+        <span>${escapeHtml(trust.label)}</span>
+        <span>Risiko Negatif: ${trust.negativeRatio}%</span>
+      </div>
+      <div>
+        <div class="shop-meta"><b>Daftar Varian & Harga Asli:</b></div>
+        <div class="variant-grid" style="margin-top:4px;">${variantsHtml}</div>
+      </div>
+      <div class="shop-meta">
+        <b>Kesehatan Toko:</b> Rating ${reviews.ratingScore || candidate.rating || "-"}★ • Terjual: ${escapeHtml(soldFmt)} • Total ulasan: ${trust.totalReviews}
+      </div>
+      <div class="rev-tabs">
+        <button class="rev-tab active" data-rev-tab="neg">Negatif 1-2★ (${negList.length})</button>
+        <button class="rev-tab" data-rev-tab="pos">Positif 5★ (${posList.length})</button>
+      </div>
+      <div class="rev-body" data-rev-body>${renderReviews(negList, true)}</div>
+    `;
+
+    const bodyEl = panelEl.querySelector("[data-rev-body]");
+    panelEl.querySelectorAll(".rev-tab").forEach((tabBtn) => {
+      tabBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        panelEl.querySelectorAll(".rev-tab").forEach((b) => b.classList.remove("active"));
+        tabBtn.classList.add("active");
+        const mode = tabBtn.getAttribute("data-rev-tab");
+        bodyEl.innerHTML = mode === "pos" ? renderReviews(posList, false) : renderReviews(negList, true);
+      });
+    });
   }
 
   function renderApiResults(container, data, fromSessionCache) {
     const parts = [];
-
-    if (data.meta?.stale) {
-      parts.push(`<div class="stale-note">Data beberapa jam lalu • Memperbarui di latar belakang...</div>`);
-    }
-
-    if (data.partial && Array.isArray(data.failed_sources) && data.failed_sources.length > 0) {
-      parts.push(
-        `<div class="status-box status-warn">Sebagian marketplace gagal/timeout (${escapeHtml(
-          data.failed_sources.join(", ")
-        )}). Menampilkan hasil yang tersedia.</div>`
-      );
-    }
-
     let results = Array.isArray(data.results) ? [...data.results] : [];
-    if (officialOnly) {
-      results = results.filter((item) => Boolean(item.is_official));
-    }
+
+    if (activeFilters.official) results = results.filter((i) => i.is_official);
+    if (activeFilters.pmPro) results = results.filter((i) => i.is_pm_pro);
+    if (activeFilters.plus) results = results.filter((i) => i.is_plus);
+    if (activeFilters.freeShipping) results = results.filter((i) => i.is_free_shipping);
+    if (activeFilters.highRating) results = results.filter((i) => (Number(i.rating) || 0) >= 4.8);
 
     if (results.length === 0) {
       currentDisplayedResults = [];
-      parts.push(
-        `<div class="status-box">${
-          officialOnly
-            ? "Tidak ada toko Official/Mall yang cocok. Nonaktifkan filter Official atau edit kata kunci."
-            : "Tidak ditemukan produk identik. Edit kata kunci di atas atau coba Mode Cepat."
-        }</div>`
-      );
-      container.innerHTML = parts.join("");
+      container.innerHTML = `<div class="status-box">Tidak ada produk yang cocok dengan filter aktif. Nonaktifkan sebagian filter atau edit kata kunci.</div>`;
       return;
     }
 
-    if (currentSortMode === "best_match") {
+    if (currentSortMode === "best_selling") {
+      results.sort((a, b) => (Number(b.sold_count) || 0) - (Number(a.sold_count) || 0) || a.price - b.price);
+    } else if (currentSortMode === "best_match") {
       results.sort((a, b) => {
         const confDiff = (Number(b.match_confidence) || 0) - (Number(a.match_confidence) || 0);
         if (Math.abs(confDiff) > 0.01) return confDiff;
-        if (Boolean(b.is_official) !== Boolean(a.is_official)) {
-          return b.is_official ? 1 : -1;
-        }
-        return (Number(a.price) || 0) - (Number(b.price) || 0);
+        if (Boolean(b.is_official) !== Boolean(a.is_official)) return b.is_official ? 1 : -1;
+        return a.price - b.price;
       });
     } else {
-      results.sort((a, b) => (Number(a.price) || 0) - (Number(b.price) || 0));
+      results.sort((a, b) => a.price - b.price);
     }
 
     currentDisplayedResults = results;
-
     const cacheLabel = fromSessionCache || data.cached ? " • Cache" : "";
     const metaInfo = `${results.length} produk cocok (${data.meta?.elapsed_ms || 0} ms${cacheLabel})`;
     parts.push(`<div class="query-meta">${escapeHtml(metaInfo)}</div>`);
 
     const anchorPrice = currentWidgetState.currentPrice || data.anchor_price || 0;
 
-    const listHtml = results
-      .slice(0, 8)
-      .map((item) => {
-        const mpClass = `mp-${escapeHtml(item.marketplace)}`;
-        const official = item.is_official ? `<span class="official-tag">✓ Official</span>` : "";
-        const matchPct = Math.round((Number(item.match_confidence) || 0) * 100);
-        const matchBadge = matchPct > 0 ? `<span class="shop-meta">Cocok ${matchPct}%</span>` : "";
-        const discount = item.discount_percent > 0 ? ` (-${item.discount_percent}%)` : "";
-        const diffBadge = renderPriceDiffBadge(item.price, anchorPrice);
-        const locBadge = getLocationBadge(item.shop_location);
-        const shopMeta = item.shop_location
-          ? `${item.shop_name} • ${item.shop_location}`
-          : item.shop_name;
+    const cardsHtml = results.slice(0, 8).map((item, idx) => {
+      let tierClass = "tier-reg";
+      if (item.shop_tier >= 3) tierClass = "tier-official";
+      else if (item.shop_tier === 2) tierClass = "tier-pmpro";
+      else if (item.shop_tier === 1) tierClass = "tier-pm";
 
-        return `
-          <a class="result-item" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">
-            <div class="result-top">
-              <div style="display:flex;align-items:center;gap:6px;">
-                <span class="mp-badge ${mpClass}">${escapeHtml(item.marketplace)}</span>
-                ${official}
-              </div>
-              ${matchBadge}
-            </div>
-            <div class="result-title">${escapeHtml(item.title)}</div>
-            <div class="result-mid">
-              <span class="price">${formatRupiah(item.price)}${escapeHtml(discount)}</span>
-              ${diffBadge}
-            </div>
-            <div class="shop-row">
-              <span class="shop-meta">${escapeHtml(shopMeta)}</span>
-              ${locBadge}
-            </div>
-          </a>
-        `;
-      })
-      .join("");
+      const plusBadge = item.is_plus ? `<span class="pill-plus">PLUS</span>` : "";
+      const boBadge = item.is_free_shipping ? `<span class="pill-bo">Bebas Ongkir</span>` : "";
+      const ratingText = item.rating > 0 ? `★ ${item.rating.toFixed(1)}` : "";
+      const soldText = item.sold_text || "";
+      const statsRight = [ratingText, soldText].filter(Boolean).join(" • ");
+      const discount = item.discount_percent > 0 ? ` (-${item.discount_percent}%)` : "";
+      const diffBadge = renderPriceDiffBadge(item.price, anchorPrice);
+      const locBadge = getLocationBadge(item.shop_location);
+      const shopMeta = item.shop_location ? `${item.shop_name} • ${item.shop_location}` : item.shop_name;
 
-    parts.push(`<div class="results-list">${listHtml}</div>`);
+      return `
+        <div class="result-card" data-card-idx="${idx}">
+          <div class="result-top">
+            <div class="badges-left">
+              <span class="tier-badge ${tierClass}">${escapeHtml(item.shop_tier_label)}</span>
+              ${plusBadge}
+              ${boBadge}
+            </div>
+            <span class="shop-meta">${escapeHtml(statsRight)}</span>
+          </div>
+          <a class="result-link" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.title)}</a>
+          <div class="result-mid">
+            <span class="price">${formatRupiah(item.price)}${escapeHtml(discount)}</span>
+            ${diffBadge}
+          </div>
+          <div class="shop-row">
+            <span class="shop-meta">${escapeHtml(shopMeta)}</span>
+            ${locBadge}
+          </div>
+          <div class="card-footer-actions">
+            <span class="shop-meta">Cocok ${Math.round((Number(item.match_confidence) || 0) * 100)}%</span>
+            <button class="intel-btn" data-intel-idx="${idx}">Lihat Varian & Ulasan</button>
+          </div>
+          <div class="intel-panel" data-intel-panel="${idx}"></div>
+        </div>
+      `;
+    }).join("");
+
+    parts.push(`<div class="results-list">${cardsHtml}</div>`);
     container.innerHTML = parts.join("");
+
+    container.querySelectorAll("button[data-intel-idx]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const idx = Number(btn.getAttribute("data-intel-idx"));
+        const candidate = currentDisplayedResults[idx];
+        const panel = container.querySelector(`[data-intel-panel="${idx}"]`);
+        if (!candidate || !panel) return;
+
+        if (panel.classList.contains("open")) {
+          panel.classList.remove("open");
+          btn.textContent = "Lihat Varian & Ulasan";
+          return;
+        }
+
+        panel.classList.add("open");
+        btn.textContent = "Tutup Detail";
+
+        if (loadedIntelCache.has(candidate.id)) {
+          renderIntelligencePanel(panel, candidate, loadedIntelCache.get(candidate.id));
+          return;
+        }
+
+        panel.innerHTML = `<div class="shop-meta">Memuat varian & analisis ulasan...</div>`;
+        const { detail, reviews } = await fetchDetailAndReviewsFromPage(candidate);
+
+        chrome.runtime.sendMessage(
+          {
+            type: "GET_PRODUCT_INTELLIGENCE",
+            payload: { candidate, preFetchedDetail: detail, preFetchedReviews: reviews }
+          },
+          (res) => {
+            if (chrome.runtime.lastError || !res?.ok) {
+              panel.innerHTML = `<div class="shop-meta" style="color:#b91c1c;">${escapeHtml(res?.error || "Gagal memuat detail produk.")}</div>`;
+              return;
+            }
+            loadedIntelCache.set(candidate.id, res.data);
+            renderIntelligencePanel(panel, candidate, res.data);
+          }
+        );
+      });
+    });
   }
 
   async function evaluatePage() {
@@ -1171,9 +1379,7 @@
 
     await Promise.all([loadRemoteSelectors(), loadUserLocation()]);
     const info = extractProductInfo(marketplace);
-    if (!info.cleanedTitle && url === lastProcessedUrl) {
-      return;
-    }
+    if (!info.cleanedTitle && url === lastProcessedUrl) return;
 
     if (
       url === lastProcessedUrl &&
@@ -1193,7 +1399,7 @@
 
     const shadow = ensureShadowWidget();
     shadow.getElementById("query-input").value = info.cleanedTitle || "";
-    shadow.getElementById("query-meta").textContent = `Asal: ${marketplace.toUpperCase()} • Harga saat ini: ${
+    shadow.getElementById("query-meta").textContent = `Asal: TOKOPEDIA • Harga varian aktif: ${
       info.currentPrice > 0 ? formatRupiah(info.currentPrice) : "Tidak terdeteksi"
     }`;
 
@@ -1206,7 +1412,6 @@
     debounceTimerId = setTimeout(evaluatePage, 600);
   }
 
-  // Detect variant clicks on PDP without URL change (500ms debounce)
   document.addEventListener("click", (e) => {
     const host = document.getElementById(HOST_ID);
     if (!host || host.contains(e.target)) return;
@@ -1219,13 +1424,11 @@
       const info = extractProductInfo(currentWidgetState.marketplace);
       if (info.currentPrice > 0 && info.currentPrice !== currentWidgetState.currentPrice) {
         currentWidgetState.currentPrice = info.currentPrice;
-        if (info.cleanedTitle) {
-          currentWidgetState.cleanedTitle = info.cleanedTitle;
-        }
+        if (info.cleanedTitle) currentWidgetState.cleanedTitle = info.cleanedTitle;
         const shadow = host.shadowRoot;
         if (shadow) {
           shadow.getElementById("query-input").value = currentWidgetState.cleanedTitle;
-          shadow.getElementById("query-meta").textContent = `Asal: ${currentWidgetState.marketplace.toUpperCase()} • Harga varian aktif: ${formatRupiah(info.currentPrice)}`;
+          shadow.getElementById("query-meta").textContent = `Asal: TOKOPEDIA • Harga varian aktif: ${formatRupiah(info.currentPrice)}`;
           updatePriceHistoryBadge(shadow);
           runLiveCompare(shadow);
         }

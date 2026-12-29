@@ -339,3 +339,54 @@ export function matchProductsWithTelemetry(sourceTitle, candidates, currentPrice
 
   return { results: matched, anchorPrice, filter_stats: stats };
 }
+
+export const RED_FLAG_KEYWORDS = [
+  "rusak", "palsu", "kw", "beda", "salah kirim", "retur",
+  "pecah", "tidak sesuai", "lama", "batal", "kosong"
+];
+
+/**
+ * Deterministic Buyer Trust & Risk Analyzer (Zero-AI).
+ * Evaluates negative review ratio (stars 1-2) and red-flag complaints.
+ */
+export function analyzeProductTrust(candidate, _detail, reviews) {
+  const dist = reviews?.distribution || {};
+  const star1 = Number(dist[1] || 0);
+  const star2 = Number(dist[2] || 0);
+  const totalFromDist = Object.values(dist).reduce((sum, n) => sum + Number(n || 0), 0);
+  const totalReviews = Number(reviews?.totalReviews || totalFromDist || candidate?.review_count || 0);
+
+  const negativeRatio = totalReviews > 0
+    ? Math.round(((star1 + star2) / totalReviews) * 1000) / 10
+    : 0;
+
+  const negMessages = Array.isArray(reviews?.negativeReviews)
+    ? reviews.negativeReviews.map((r) => String(r.message || "").toLowerCase()).join(" ")
+    : "";
+
+  const redFlagsFound = RED_FLAG_KEYWORDS.filter((kw) => negMessages.includes(kw));
+  const rating = Number(reviews?.ratingScore || candidate?.rating || 0);
+  const isTrustedTier = Boolean(candidate?.is_official || candidate?.is_pm_pro);
+
+  let status = "warning";
+  let label = "Perlu Cek Ulasan";
+
+  if (negativeRatio > 8 || redFlagsFound.length >= 3) {
+    status = "high_risk";
+    label = "Risiko Tinggi";
+  } else if (isTrustedTier && rating >= 4.7 && negativeRatio < 3 && redFlagsFound.length === 0) {
+    status = "safe";
+    label = "Aman / Terpercaya";
+  } else if (negativeRatio < 3 && rating >= 4.7 && redFlagsFound.length <= 1) {
+    status = "safe";
+    label = "Aman / Terpercaya";
+  }
+
+  return {
+    status,
+    label,
+    negativeRatio,
+    totalReviews,
+    redFlagsFound
+  };
+}
