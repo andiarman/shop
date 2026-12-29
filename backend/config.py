@@ -27,9 +27,8 @@ class Settings(BaseSettings):
     timeout_fast_seconds: float = 6.0
     timeout_scraper_seconds: float = 18.0
 
-    # AI Matcher (Fase 4)
-    gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.0-flash-lite"
+    # Rate limiting (requests per minute per API key)
+    rate_limit_per_minute: int = 30
 
     # Affiliate credentials
     shopee_affiliate_app_id: str = ""

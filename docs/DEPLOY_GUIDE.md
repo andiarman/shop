@@ -15,8 +15,7 @@
    fly secrets set API_KEY="ganti-dengan-api-key-rahasia" \
      CONNECTOR_MODE="mock" \
      UPSTASH_REDIS_REST_URL="https://xxx.upstash.io" \
-     UPSTASH_REDIS_REST_TOKEN="xxx" \
-     GEMINI_API_KEY="AIza..."
+     UPSTASH_REDIS_REST_TOKEN="xxx"
    ```
 3. Deploy:
    ```bash
@@ -28,7 +27,7 @@
 1. Buat project baru di Railway -> **Deploy from GitHub repo**.
 2. Pilih repository `cekharga-id`, lalu atur **Root Directory** ke `/backend`.
 3. Railway otomatis mendeteksi `backend/Dockerfile`.
-4. Tambahkan Variables (`API_KEY`, `CONNECTOR_MODE`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `GEMINI_API_KEY`).
+4. Tambahkan Variables (`API_KEY`, `CONNECTOR_MODE`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`).
 5. Aktifkan domain publik di tab **Settings -> Networking**.
 
 ---

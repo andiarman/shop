@@ -11,7 +11,7 @@
 | **Extension State** | `chrome.storage.session` + `chrome.storage.sync` + `chrome.storage.local` | Service Worker MV3 mati setelah ~30 detik idle; `Map` di RAM akan hilang, sehingga cache hasil per query wajib memakai `chrome.storage.session`. |
 | **Extension UI** | Vanilla JS (ES6+) + Shadow DOM (`mode: "open"`) | Tanpa build step (langsung *Load Unpacked* di Brave/Chrome), kebal CSS marketplace, dan tidak terblokir Brave Shields. |
 | **Backend & Cache** | Python 3.12+, FastAPI, `httpx`, `upstash-redis` | HTTP REST client Upstash Redis cocok untuk container serverless (Fly.io/Railway/Koyeb) tanpa overhead TCP pool. |
-| **AI Product Matching** | `google-genai` (`gemini-2.5-flash-lite` / `gemini-2.0-flash-lite`) dengan Structured JSON Output | 1x panggilan LLM (*single-shot batch*) dengan `response_schema` Pydantic untuk menyaring hingga 15 kandidat sekaligus. |
+| **Product Matching** | `rapidfuzz` (C++ Python) + 4-Layer Deterministic Matcher (`backend/matcher.py`) | 100% tanpa AI API (biaya Rp0, latensi < 2 ms): *Negative Keyword Gate*, *Hard-Spec & Model Code Extractor*, *Anchor-Price Filter* (40%–160%), dan *Weighted Fuzzy Scoring*. |
 | **Data Marketplace 2026** | Shopee Affiliate GraphQL (`productOfferV2`), Tokopedia–TikTok Shop Partner API, Lazada Open Platform (`LazOP`), plus fallback scraper/Mode Cepat | Shopee menerapkan *hard login-wall* pada halaman pencarian web, sehingga backend memprioritaskan `affiliate` dan ekstensi menyediakan **Mode Cepat** berbasis session browser user. |
 | **GitHub Release CI/CD** | `actions/checkout@v4` + `softprops/action-gh-release@v3` (Node 24 runtime) | Validasi `manifest.json` otomatis, zip `/extension`, dan rilis saat tag `v*` di-push. |
 
@@ -40,7 +40,7 @@ cekharga-id/
 │   ├── main.py                        # FastAPI app, CORSMiddleware regex, X-API-Key, /api/compare
 │   ├── config.py                      # Environment settings (Pydantic Settings)
 │   ├── cache.py                       # Upstash Redis async/REST cache (TTL 3 jam)
-│   ├── ai_matcher.py                  # Anchor-Price Filter (40%-160%) + Single-Shot Batch LLM
+│   ├── matcher.py                     # Anchor-Price Filter (40%-160%) + 4-Layer Deterministic Matcher
 │   ├── requirements.txt               # Dependencies Python 3.12+
 │   ├── Dockerfile                     # Siap auto-deploy ke Fly.io / Railway / Koyeb
 │   └── .env.example                   # Template environment variables

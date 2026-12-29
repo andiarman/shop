@@ -113,59 +113,50 @@
   }
 
   /**
-   * Extract product title & current price from DOM or JSON-LD.
+   * Extract product title & active variant price from DOM first, then JSON-LD fallback.
+   * Prioritizing DOM prevents variant/range price mismatches (e.g., 128GB vs 512GB).
    */
   function extractProductInfo(marketplace) {
     let rawTitle = "";
     let currentPrice = 0;
 
-    // 1. Try JSON-LD structured data first (reliable across SPA updates)
-    const ldScripts = document.querySelectorAll('script[type="application/ld+json"]');
-    for (const script of ldScripts) {
-      try {
-        const parsed = JSON.parse(script.textContent || "{}");
-        const items = Array.isArray(parsed) ? parsed : [parsed];
-        for (const item of items) {
-          if (item && item["@type"] === "Product") {
-            if (!rawTitle && item.name) rawTitle = item.name;
-            const offer = Array.isArray(item.offers) ? item.offers[0] : item.offers;
-            if (!currentPrice && offer && offer.price) {
-              currentPrice = Math.round(Number(offer.price) || 0);
-            }
-          }
-        }
-      } catch {
-        // Ignore malformed JSON-LD
-      }
+    // 1. Marketplace-specific DOM selectors (reflects currently selected variant)
+    if (marketplace === "tokopedia") {
+      const titleEl = document.querySelector('[data-testid="lblPDPDetailProductName"], h1');
+      rawTitle = titleEl?.textContent?.trim() || "";
+      const priceEl = document.querySelector('[data-testid="lblPDPDetailProductPrice"]');
+      currentPrice = parseIdrPrice(priceEl?.textContent);
+    } else if (marketplace === "shopee") {
+      const titleEl = document.querySelector('h1, [data-sqe="name"], .attM6y');
+      rawTitle = titleEl?.textContent?.trim() || "";
+      const priceEl = document.querySelector(".pqTWkA, .G27FPf, [data-testid='pdp-price']");
+      currentPrice = parseIdrPrice(priceEl?.textContent);
+    } else if (marketplace === "lazada") {
+      const titleEl = document.querySelector("h1.pdp-mod-product-badge-title, h1");
+      rawTitle = titleEl?.textContent?.trim() || "";
+      const priceEl = document.querySelector(".pdp-price_type_normal, .pdp-product-price span");
+      currentPrice = parseIdrPrice(priceEl?.textContent);
     }
 
-    // 2. Marketplace-specific DOM selectors
-    if (marketplace === "tokopedia") {
-      if (!rawTitle) {
-        const el = document.querySelector('[data-testid="lblPDPDetailProductName"], h1');
-        rawTitle = el?.textContent?.trim() || "";
-      }
-      if (!currentPrice) {
-        const priceEl = document.querySelector('[data-testid="lblPDPDetailProductPrice"]');
-        currentPrice = parseIdrPrice(priceEl?.textContent);
-      }
-    } else if (marketplace === "shopee") {
-      if (!rawTitle) {
-        const el = document.querySelector('h1, [data-sqe="name"], .attM6y');
-        rawTitle = el?.textContent?.trim() || "";
-      }
-      if (!currentPrice) {
-        const priceEl = document.querySelector(".pqTWkA, .G27FPf, [data-testid='pdp-price']");
-        currentPrice = parseIdrPrice(priceEl?.textContent);
-      }
-    } else if (marketplace === "lazada") {
-      if (!rawTitle) {
-        const el = document.querySelector("h1.pdp-mod-product-badge-title, h1");
-        rawTitle = el?.textContent?.trim() || "";
-      }
-      if (!currentPrice) {
-        const priceEl = document.querySelector(".pdp-price_type_normal, .pdp-product-price span");
-        currentPrice = parseIdrPrice(priceEl?.textContent);
+    // 2. Fallback to JSON-LD structured data if DOM selectors missed title or price
+    if (!rawTitle || !currentPrice) {
+      const ldScripts = document.querySelectorAll('script[type="application/ld+json"]');
+      for (const script of ldScripts) {
+        try {
+          const parsed = JSON.parse(script.textContent || "{}");
+          const items = Array.isArray(parsed) ? parsed : [parsed];
+          for (const item of items) {
+            if (item && item["@type"] === "Product") {
+              if (!rawTitle && item.name) rawTitle = item.name;
+              const offer = Array.isArray(item.offers) ? item.offers[0] : item.offers;
+              if (!currentPrice && offer && offer.price) {
+                currentPrice = Math.round(Number(offer.price) || 0);
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed JSON-LD
+        }
       }
     }
 
@@ -450,7 +441,7 @@
             </div>
           </div>
 
-          <div class="section-label">Mode Live API (AI Matcher)</div>
+          <div class="section-label">Mode Live API (Deterministic Matcher)</div>
           <div id="live-container">
             <div class="status-box">Memulai...</div>
           </div>
@@ -595,6 +586,9 @@
         const mpClass = `mp-${escapeHtml(item.marketplace)}`;
         const official = item.is_official ? `<span class="official-tag">✓ Official</span>` : "";
         const discount = item.discount_percent > 0 ? ` (-${item.discount_percent}%)` : "";
+        const shopMeta = item.shop_location
+          ? `${item.shop_name} • ${item.shop_location}`
+          : item.shop_name;
         return `
           <a class="result-item" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">
             <div class="result-top">
@@ -604,7 +598,7 @@
             <div class="result-title">${escapeHtml(item.title)}</div>
             <div class="result-bottom">
               <span class="price">${formatRupiah(item.price)}${escapeHtml(discount)}</span>
-              <span class="shop-meta">${escapeHtml(item.shop_name)}</span>
+              <span class="shop-meta">${escapeHtml(shopMeta)}</span>
             </div>
           </a>
         `;
@@ -678,8 +672,9 @@
 
   window.addEventListener("popstate", scheduleEvaluation);
 
+  // Lightweight URL-only MutationObserver (avoids re-evaluating on infinite-scroll DOM changes)
   const observer = new MutationObserver(() => {
-    if (window.location.href !== lastProcessedUrl || !document.getElementById(HOST_ID)) {
+    if (window.location.href !== lastProcessedUrl) {
       scheduleEvaluation();
     }
   });

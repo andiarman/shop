@@ -11,7 +11,7 @@ Dokumen ini berisi referensi menyeluruh (tanpa ringkasan) mengenai bahasa pemrog
 | **JavaScript (ES6+ / Manifest V3)** | `extension/background.js`, `extension/content.js`, `extension/popup.js` | Menjalankan Service Worker ekstensi, manipulasi DOM & Shadow DOM di halaman marketplace, manajemen cache sesi (`chrome.storage.session`), dan komunikasi pesan antar-konteks (`chrome.runtime.sendMessage`). Tanpa bundler/transpiler agar bisa langsung *Load Unpacked*. |
 | **HTML5 & CSS3 (Scoped Shadow DOM)** | `extension/popup.html`, template CSS di `extension/content.js` | Menyusun antarmuka popup pengaturan ekstensi dan floating widget yang terisolasi dari CSS Tokopedia/Shopee/Lazada menggunakan Shadow DOM (`mode: "open"`) dan aturan `:host { all: initial; }`. |
 | **JSON** | `extension/manifest.json` | Deklarasi izin ekstensi MV3 (`permissions`, `host_permissions`), registrasi Service Worker, dan pola injeksi `content_scripts`. |
-| **Python 3.12+ (Asyncio & Type Hints)** | `backend/*.py`, `backend/connectors/*.py` | Menjalankan server API asinkron berbasis FastAPI, pemanggilan paralel `asyncio.gather`, validasi skema Pydantic, komunikasi HTTP (`httpx`), koneksi Upstash Redis REST, dan integrasi Google GenAI SDK. |
+| **Python 3.12+ (Asyncio & Type Hints)** | `backend/*.py`, `backend/connectors/*.py` | Menjalankan server API asinkron berbasis FastAPI, pemanggilan paralel `asyncio.gather`, validasi skema Pydantic, komunikasi HTTP (`httpx`), koneksi Upstash Redis REST, dan pencocokan produk deterministik berbasis C++ (`rapidfuzz`). |
 | **GraphQL (di dalam Python)** | `backend/connectors/shopee.py` | Query `productOfferV2` ke endpoint `https://open-api.affiliate.shopee.co.id/graphql` untuk mengambil data produk Shopee secara resmi tanpa terhalang *login-wall* pencarian web. |
 | **YAML** | `.github/workflows/release-extension.yml` | Konfigurasi pipeline CI/CD GitHub Actions untuk validasi otomatis `manifest.json`, pengemasan `.zip`, dan pembuatan GitHub Release. |
 | **Dockerfile & TOML** | `backend/Dockerfile`, `backend/fly.toml` | Pengemasan container Linux ringan (`python:3.12-slim`) non-root dan konfigurasi deployment Fly.io (region `sin` Singapura). |
@@ -33,13 +33,12 @@ flowchart LR
         API["backend/main.py\n(GET /api/compare + CORS + X-API-Key)"]
         CACHE["backend/cache.py\n(Upstash Redis TTL 3 Jam)"]
         CONN["backend/connectors/*\n(Tokopedia, Shopee, Lazada)"]
-        AI["backend/ai_matcher.py\n(Anchor Filter 40%-160% + Gemini Batch)"]
+        MATCH["backend/matcher.py\n(4-Layer Deterministic Matcher)"]
     end
 
     subgraph External["Layanan Eksternal"]
         GH["GitHub Releases API\n(andiarman/shop)"]
         REDIS["Upstash Redis REST"]
-        LLM["Gemini Flash-Lite API"]
     end
 
     PDP -->|"DOM & URL SPA"| CS
@@ -51,8 +50,7 @@ flowchart LR
     API -->|"Cek/Simpan Cache"| CACHE
     CACHE <-->|"HTTPS REST"| REDIS
     API -->|"asyncio.gather (timeout 6s/18s)"| CONN
-    API -->|"Kandidat mentah + current_price"| AI
-    AI -->|"1x GenerateContentConfig (JSON Schema)"| LLM
+    API -->|"Kandidat mentah + current_price (< 2ms lokal)"| MATCH
 ```
 
 ### Alur Data Terhubung (Step-by-Step)
@@ -65,9 +63,9 @@ flowchart LR
    - `verify_api_key` memvalidasi header `X-API-Key` dengan `hmac.compare_digest`.
    - `PriceCache.get()` mengecek Upstash Redis (TTL 3 jam).
    - Jika miss, 3 connector (`TokopediaConnector`, `ShopeeConnector`, `LazadaConnector`) dijalankan paralel via `asyncio.gather(..., return_exceptions=True)` dengan batas timeout adaptif (`6.0s` untuk `mock`/`affiliate`, `18.0s` untuk `scraper`). Jika ada yang gagal/timeout, backend tetap mengembalikan hasil marketplace lain dengan `partial: true` dan daftar `failed_sources`.
-6. **Penyaringan & AI Matching (`ai_matcher.py`):**
+6. **Penyaringan & Deterministic Matching (`matcher.py`):**
    - `filter_by_anchor_price()` membuang kandidat di luar `40%–160%` dari `anchor_price` (`current_price`, atau median jika `current_price == 0`).
-   - `match_products_batch()` mengirim maksimal 15 kandidat dalam **1 panggilan** ke Gemini Flash-Lite dengan `response_schema=BatchMatchOutput` untuk memisahkan produk asli dari aksesoris/dus/DP.
+   - `match_products_deterministic()` menjalankan *Negative Keyword Gate* (anti-aksesoris/bekas/DP), *Hard-Spec & Model Code Extractor* (kapasitas/berat/kode model), dan *RapidFuzz Weighted Scoring* (`< 2 ms` di CPU lokal, 100% tanpa AI API).
 7. **Render UI (`content.js`):** Hasil JSON dikirim balik ke `content.js` dan dirender di dalam Shadow DOM.
 
 ---
@@ -124,15 +122,15 @@ flowchart LR
      - Tokopedia: minimal 2 segmen path (`/{toko}/{produk}`) dan mengecualikan segmen non-PDP (`search`, `cart`, `checkout`, `promo`, `user`, `wishlist`, `chat`, dll.).
   3. `cleanProductTitle(rawTitle)`: Menghapus tag kurung spam (`[COD]`, `(PROMO)`, `【GARANSI】`), kata kunci promosi (`TERMURAH`, `FREE ONGKIR`, `ORIGINAL 100%`, `BISA COD`, dll.), emoji, simbol pemisah, dan membatasi maksimal 12 kata pertama.
   4. `parseIdrPrice(text)`: Mengambil digit numerik dari format Rupiah dan mengembalikan integer (minimal 100).
-  5. `extractProductInfo(marketplace)`: Membaca metadata dari `<script type="application/ld+json">` (`@type: "Product"`), lalu selector DOM spesifik per marketplace, dan terakhir fallback ke `document.title`.
+  5. `extractProductInfo(marketplace)`: Memprioritaskan selector DOM harga varian aktif terlebih dahulu (mencegah salah harga varian dari range JSON-LD), lalu fallback ke `<script type="application/ld+json">` dan `document.title`.
   6. `formatRupiah(amount)`: Memformat angka menjadi string `"Rp..."` dengan pemisah ribuan `id-ID`.
   7. `removeWidget()`: Membersihkan `slowTimerId` dan menghapus elemen `#cekharga-id-shadow-host` dari DOM saat user keluar dari PDP.
   8. `ensureShadowWidget()`: Membuat elemen host dengan `position: fixed; bottom: 20px; right: 20px; z-index: 2147483647;`, menempelkan `attachShadow({ mode: "open" })`, menyuntikkan `<style>` terisolasi, dan memasang event listener tombol perkecil (`_`/`+`), `Refresh`, `Buka 3 Termurah`, dan tombol per-marketplace.
   9. `escapeHtml(str)`: Melakukan sanitasi karakter HTML (`&`, `<`, `>`, `"`) sebelum rendering untuk mencegah XSS dari judul produk pihak ketiga.
   10. `runLiveCompare(shadow)`: Mengatur timer 4 detik untuk perubahan teks loading, mengirim `COMPARE_PRICES` ke `background.js`, dan memanggil `renderApiResults()`.
-  11. `renderApiResults(container, data, fromSessionCache)`: Merender banner peringatan jika `data.partial === true` beserta `data.failed_sources`, statistik waktu & status cache, dan hingga 8 kartu hasil produk (`marketplace`, `is_official`, `title`, `price`, `discount_percent`, `shop_name`, `url`).
+  11. `renderApiResults(container, data, fromSessionCache)`: Merender banner peringatan jika `data.partial === true` beserta `data.failed_sources`, statistik waktu & status cache, dan hingga 8 kartu hasil produk (`marketplace`, `is_official`, `title`, `price`, `discount_percent`, `shop_name`, `shop_location`, `url`).
   12. `evaluatePage()` & `scheduleEvaluation()`: Mengevaluasi URL & DOM dengan debounce 600ms; memasang atau mencabut widget sesuai hasil `isProductDetailPage()`.
-- **SPA Navigation Hooks:** Membungkus `history.pushState` dan `history.replaceState`, mendengarkan `popstate`, serta menjalankan `MutationObserver` pada `document.documentElement`.
+- **SPA Navigation Hooks:** Membungkus `history.pushState` dan `history.replaceState`, mendengarkan `popstate`, serta menjalankan `MutationObserver` ringan yang hanya memicu evaluasi ulang ketika `window.location.href !== lastProcessedUrl`.
 
 ### 3.4 `extension/popup.html` & `extension/popup.js`
 - `popup.html`: Menyediakan form input `#backend-url`, `#api-key`, `#github-repo`, banner update `#update-banner`, serta tombol `#save-btn`, `#check-update-btn`, dan `#clear-cache-btn`.
@@ -152,7 +150,8 @@ flowchart LR
   - Keamanan & mode: `api_key`, `connector_mode` (`"mock" | "affiliate" | "scraper"`).
   - Cache: `upstash_redis_rest_url`, `upstash_redis_rest_token`, `cache_ttl_seconds` (`10800` detik = 3 jam).
   - Timeout adaptif: `timeout_fast_seconds` (`6.0`), `timeout_scraper_seconds` (`18.0`), dan properti `@property active_connector_timeout` yang otomatis memilih timeout sesuai `connector_mode`.
-  - Kredensial AI & Marketplace: `gemini_api_key`, `gemini_model`, kredensial affiliate Shopee/Tokopedia-TikTok/Lazada, serta token Firecrawl/Apify.
+  - Rate limiting: `rate_limit_per_minute` (`30` request/menit per `X-API-Key`).
+  - Kredensial Marketplace & Scraper: kredensial affiliate Shopee/Tokopedia-TikTok/Lazada, serta token Firecrawl/Apify.
 - **Fungsi `get_settings()`**: Menggunakan `@lru_cache` agar objek `Settings` hanya di-parse sekali.
 
 ### 4.2 `backend/cache.py` (Python Async + Upstash Redis)
@@ -184,32 +183,26 @@ flowchart LR
 - `_search_affiliate`: Menandatangani parameter request dengan HMAC-SHA256 (`sign_method=sha256`) ke endpoint LazOP `/marketing/product/feed`.
 - `_search_scraper`: Template pemanggilan Firecrawl `/v1/scrape` dengan format `extract`.
 
-### 4.7 `backend/ai_matcher.py` (Anchor Filter + Single-Shot LLM)
-- **Konstanta:** `MAX_BATCH_CANDIDATES = 15`, `ANCHOR_MIN_RATIO = 0.40`, `ANCHOR_MAX_RATIO = 1.60`.
-- **Skema Pydantic Output Terstruktur:**
-  - `CandidateMatchDecision`: Field `id`, `is_identical` (`bool`), `confidence` (`0.0–1.0`), `reason` (`str`).
-  - `BatchMatchOutput`: Field `decisions: list[CandidateMatchDecision]`.
+### 4.7 `backend/matcher.py` (4-Layer Zero-AI Deterministic Matcher)
+- **Konstanta:** `ANCHOR_MIN_RATIO = 0.40`, `ANCHOR_MAX_RATIO = 1.60`, `MIN_MATCH_SCORE = 0.65`, `TRAP_KEYWORDS`, `NOISE_WORDS`, `SPEC_PATTERN`, `MODEL_CODE_PATTERN`.
 - **Fungsi-fungsi:**
-  1. `resolve_anchor_price(candidates, current_price)`: Mengembalikan `current_price` jika `> 0`; jika `0`, menghitung nilai median harga kandidat via `statistics.median`.
-  2. `filter_by_anchor_price(candidates, current_price)`: Membuang kandidat yang harganya `< 40%` atau `> 160%` dari `anchor_price`. Mengembalikan tuple `(filtered, anchor_price)`.
-  3. `match_products_batch(source_title, candidates, settings)`:
-     - Mengambil maksimal 15 kandidat termurah (`candidates[:15]`).
-     - Jika `GEMINI_API_KEY` kosong, langsung mengembalikan kandidat yang lolos Anchor Filter dengan `match_confidence = 0.85` (agar mode `mock` tetap jalan tanpa API key).
-     - Jika `GEMINI_API_KEY` tersedia, memanggil `client.aio.models.generate_content(...)` **1 kali saja** dengan `response_mime_type="application/json"` dan `response_schema=BatchMatchOutput`.
-     - Memetakan `decisions` berdasarkan `id` dan hanya meloloskan item dengan `is_identical === True`. Jika LLM error, melakukan fallback aman ke list hasil Anchor Filter.
+  1. `normalize_text(text)`: Menghapus kurung, karakter non-alfanumerik, dan kata spam penjual (`NOISE_WORDS`).
+  2. `extract_specs(text)`: Mengekstrak dan menormalkan satuan ukuran/kapasitas/berat (misal `250gr` -> `250g`, `liter` -> `l`).
+  3. `extract_model_codes(text)`: Mengekstrak kode model alfanumerik (misal `r50i`, `g304`, `s24`) dengan mengecualikan satuan ukuran.
+  4. `has_trap_mismatch(source_raw, candidate_raw)`: Menolak kandidat yang mengandung kata jebakan (`TRAP_KEYWORDS`) jika kata tersebut tidak ada di judul produk asal.
+  5. `resolve_anchor_price(candidates, current_price)`: Mengembalikan `current_price` jika `> 0`; jika `0`, menghitung nilai median harga kandidat via `statistics.median`.
+  6. `filter_by_anchor_price(candidates, current_price)`: Membuang kandidat yang harganya `< 40%` atau `> 160%` dari `anchor_price`.
+  7. `match_products_deterministic(source_title, candidates, anchor_price=0)`: Menjalankan *Negative Keyword Gate*, pengecekan konflik spesifikasi & kode model, serta pembobotan `rapidfuzz.fuzz.token_set_ratio` / `token_sort_ratio` + kedekatan harga dalam `< 2 ms` (100% lokal tanpa AI API).
 
 ### 4.8 `backend/main.py` (FastAPI Entrypoint)
 - **`CORSMiddleware`**: Mengizinkan origin hanya yang cocok dengan regex `r"^(chrome-extension://.*|http://localhost:\d+)$"`.
+- **Rate Limiter & Request Coalescing**: `_rate_buckets` (*sliding window* 60 detik per `X-API-Key`) dan `_in_flight_requests` (menggabungkan request paralel identik via `asyncio.shield` agar tidak membanjiri marketplace saat tombol Refresh ditekan berkali-kali).
 - **Model `CompareMeta` & `CompareResponse`**: Mengunci struktur respons JSON sesuai `docs/API_CONTRACT.md`.
-- **`verify_api_key(...)`**: Dependency FastAPI yang memeriksa keberadaan header `X-API-Key` (`401`) dan mencocokkannya dengan `settings.api_key` menggunakan `hmac.compare_digest` (`403`).
+- **`verify_api_key(...)`**: Dependency FastAPI yang memeriksa header `X-API-Key` (`401`), mencocokkannya dengan `hmac.compare_digest` (`403`), dan menerapkan batas `rate_limit_per_minute` (`429`).
 - **`_run_connector_with_timeout(...)`**: Membungkus `connector.search()` dalam `asyncio.wait_for(..., timeout=timeout_seconds)`.
+- **`_execute_compare_pipeline(...)`**: Menjalankan connector paralel, `filter_by_anchor_price()`, `match_products_deterministic()`, pengurutan harga termurah, dan penyimpanan ke Redis.
 - **`health_check()` (`GET /health`)**: Mengembalikan `{"status": "ok", "connector_mode": ...}` untuk health check Fly.io/Railway/Koyeb.
-- **`compare_prices(...)` (`GET /api/compare`)**:
-  1. Mengecek `PriceCache.get(cache_key)`.
-  2. Menjalankan `TokopediaConnector`, `ShopeeConnector`, dan `LazadaConnector` secara paralel via `asyncio.gather(*tasks, return_exceptions=True)`.
-  3. Mengumpulkan hasil sukses dan mencatat marketplace yang error/timeout ke `failed_sources` (tanpa error 500).
-  4. Menjalankan `filter_by_anchor_price()` -> `match_products_batch()` -> mengurutkan hasil berdasarkan `price` termurah.
-  5. Menyimpan ke Redis hanya jika `!response.partial` dan `response.results` tidak kosong.
+- **`compare_prices(...)` (`GET /api/compare`)**: Mengecek `PriceCache.get(cache_key)`, melakukan *in-flight coalescing*, dan menjalankan `_execute_compare_pipeline()`.
 
 ---
 
