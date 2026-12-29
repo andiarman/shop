@@ -1,6 +1,6 @@
-# Dokumentasi Teknis Lengkap — CekHarga ID (100% Standalone MV3)
+# Dokumentasi Teknis Lengkap — CekHarga ID (Hybrid Plugin-Only + Cloudflare Edge Engine)
 
-Dokumen ini berisi referensi menyeluruh (tanpa ringkasan) mengenai bahasa pemrograman, arsitektur **100% Standalone (Zero-Backend, Zero-Server, Zero-API-Key, Zero-AI API)**, penjelasan rinci setiap file dan fungsi, serta peta keterhubungan kode di dalam repository **CekHarga ID (`andiarman/shop`)**.
+Dokumen ini berisi referensi menyeluruh (tanpa ringkasan) mengenai bahasa pemrograman, arsitektur **Hybrid Plugin-Only dengan Invisible Edge Engine (GitHub <-> Cloudflare <-> Brave Extension)** yang **100% Zero-AI API** dan **Zero-Key UX**, penjelasan rinci setiap file dan fungsi, serta peta keterhubungan kode pada repository **`andiarman/shop`**.
 
 ---
 
@@ -8,143 +8,150 @@ Dokumen ini berisi referensi menyeluruh (tanpa ringkasan) mengenai bahasa pemrog
 
 | Bahasa / Format | Lokasi Penggunaan | Peran Teknis |
 | :--- | :--- | :--- |
-| **JavaScript (ES6+ / Manifest V3 Modules)** | `extension/background.js`, `extension/fetcher.js`, `extension/matcher.js`, `extension/content.js`, `extension/popup.js` | Menjalankan Service Worker MV3 (`"type": "module"`), pengambilan data langsung ke API marketplace (`fetch` + `credentials: "include"` + `AbortController`), algoritma pencocokan deterministik murni di JS, Shadow DOM widget, dan komunikasi pesan Chrome Extension (`chrome.runtime.sendMessage`). Tanpa bundler/transpiler agar bisa langsung *Load Unpacked*. |
-| **HTML5 & CSS3 (Scoped Shadow DOM)** | `extension/popup.html`, template CSS di `extension/content.js` | Menyusun antarmuka popup pengaturan/watchlist (memenuhi kontras WCAG AA `#047857` dan ukuran teks minimal `11px`) serta floating widget di halaman produk yang terisolasi total dari CSS Tokopedia/Shopee/Lazada melalui Shadow DOM (`mode: "open"`) dan `:host { all: initial; }`. |
-| **JSON** | `extension/manifest.json`, `extension/selectors.json` | Deklarasi izin ekstensi MV3 (`permissions`, `host_permissions`, `background`, `content_scripts`, `action`) serta konfigurasi remote CSS selector fallback untuk judul, harga varian aktif, dan label varian. |
-| **GraphQL (di dalam `fetcher.js`)** | `extension/fetcher.js` (`searchTokopedia`) | Query `SearchProductQueryV4` (`ace_search_product_v4`) ke `https://gql.tokopedia.com/graphql/SearchProductQueryV4` untuk mengambil 15 produk teratas Tokopedia/TikTok Shop. |
-| **YAML** | `.github/workflows/release-extension.yml` | Konfigurasi pipeline CI/CD GitHub Actions untuk validasi otomatis `manifest.json`, pengemasan `cekharga-extension-vX.X.X.zip`, dan publikasi ke GitHub Releases. |
+| **JavaScript (ES6+ / MV3 Modules)** | `extension/background.js`, `extension/fetcher.js`, `extension/matcher.js`, `extension/content.js`, `extension/popup.js` | Menjalankan Service Worker MV3 (`"type": "module"`), direct fetch Tier 1 menggunakan sesi login browser (`credentials: "include"`), fallback Tier 2 ke Cloudflare Worker, algoritma pencocokan deterministik murni JS, Shadow DOM widget, dan komunikasi `chrome.runtime.sendMessage`. |
+| **JavaScript (Cloudflare Workers ES Modules)** | `worker/src/index.js`, `worker/src/matcher.js` | Menjalankan Edge Engine serverless di Cloudflare Workers dengan validasi `Origin` khusus ekstensi, Cloudflare KV cache (TTL 3 jam), KV Circuit Breaker, KV Rate Limiter, dan pembacaan hasil *pre-scraped* dari GitHub Actions. |
+| **Node.js (ES Modules + Playwright Stealth)** | `scripts/stealth_scraper.mjs` | Menjalankan skrip headless Chromium Stealth di GitHub Actions tiap 6 jam untuk mengumpulkan harga produk populer dan menyetorkannya langsung ke Cloudflare KV via REST API (tanpa `git commit` ke repo). |
+| **HTML5 & CSS3 (Scoped Shadow DOM)** | `extension/popup.html`, CSS di `extension/content.js` | Antarmuka popup Zero-Key (WCAG AA `#047857`, teks minimal `11px`) dan floating widget terisolasi penuh dari CSS marketplace melalui Shadow DOM (`mode: "open"`) serta `:host { all: initial; }`. |
+| **JSON** | `extension/manifest.json`, `extension/rules.json`, `extension/selectors.json`, `worker/package.json` | Konfigurasi izin MV3 (`declarativeNetRequestWithHostAccess`), aturan modifikasi header `Origin`/`Referer` (`rules.json`), dan daftar selector DOM terverifikasi (`selectors.json`). |
+| **GraphQL (`SearchProductV5Query`)** | `extension/fetcher.js`, `worker/src/index.js` | Query `searchProductV5(params: $params)` ke endpoint resmi 2026 `https://gql.tokopedia.com/graphql/SearchProductV5Query`. |
+| **TOML & YAML** | `worker/wrangler.toml`, `.github/workflows/*.yml` | Konfigurasi Wrangler (`CEKHARGA_KV`, `observability`, `compatibility_date`) dan 3 workflow otomatisasi GitHub Actions. |
 
 ---
 
-## 2. Peta Keterhubungan Kode (End-to-End Standalone Architecture)
+## 2. Peta Keterhubungan Kode (End-to-End Hybrid Architecture)
 
 ```mermaid
 flowchart LR
-    subgraph Browser["Chrome / Brave Browser (100% Standalone MV3)"]
+    subgraph Browser["Brave / Chrome Browser (Plugin-Only Zero-Key)"]
         PDP["Halaman PDP Marketplace\n(Tokopedia / Shopee / Lazada)"]
-        CS["extension/content.js\n(Shadow DOM + URL-diff Observer)"]
-        POP["extension/popup.html + popup.js\n(chrome.storage.sync + Watchlist)"]
+        CS["extension/content.js\n(Shadow DOM + Variant Click + URL-diff Observer)"]
+        POP["extension/popup.html + popup.js\n(User Location + Watchlist)"]
 
         subgraph SW["MV3 Service Worker"]
-            BG["extension/background.js\n(Session Cache + Coalescing + Circuit Breaker\n+ Price History + Watchlist Alarm)"]
+            BG["extension/background.js\n(Tier 1 + Tier 2 Fallback + Session CB + History + Watchlist)"]
             FETCH["extension/fetcher.js\n(Direct Fetcher + AbortController 8s)"]
-            MATCH["extension/matcher.js\n(Pure JS 4-Layer Deterministic Matcher)"]
+            MATCH["extension/matcher.js\n(Pure JS 4-Layer Matcher)"]
+            DNR["extension/rules.json\n(declarativeNetRequest Origin/Referer)"]
         end
     end
 
-    subgraph External["Endpoint Publik & Sesi Browser User"]
-        MP["Marketplace APIs\n(gql.tokopedia.com / lazada ajax / shopee v4)"]
-        GH["GitHub API & Raw\n(andiarman/shop)"]
+    subgraph Cloudflare["Invisible Edge Engine"]
+        CFW["worker/src/index.js\n(Plugin-Only Origin Guard + KV CB + Rate Limit)"]
+        CFM["worker/src/matcher.js\n(4-Layer Matcher)"]
+        KV[("Cloudflare KV\nCEKHARGA_KV")]
     end
 
-    PDP -->|"DOM Varian Aktif & URL SPA"| CS
-    CS -->|"sendMessage: COMPARE_PRICES / RECORD_PRICE_SNAPSHOT / ADD_WATCHLIST / GET_SELECTORS"| BG
-    POP -->|"chrome.storage.sync (userLocation, githubRepo)"| CS
-    POP -->|"sendMessage: CHECK_UPDATE / GET_WATCHLIST / REMOVE_WATCHLIST"| BG
-    BG -->|"Promise.allSettled (Timeout 8s)"| FETCH
-    FETCH <-->|"HTTPS + credentials: include"| MP
-    BG -->|"Kandidat mentah + currentPrice"| MATCH
-    MATCH -->|"Hasil cocok + filter_stats"| BG
-    BG -->|"GET /releases/latest & selectors.json (Cache 24h)"| GH
+    subgraph GitHub["GitHub Automation (andiarman/shop)"]
+        W_DEPLOY["deploy-cloudflare.yml\n(Deploy Worker + Sync selectors.json)"]
+        W_SCRAPE["stealth-scraper.yml\n(Playwright Stealth tiap 6 jam)"]
+        W_REL["release-extension.yml\n(Build .zip ke Releases)"]
+    end
+
+    PDP -->|"DOM Varian & Klik Varian"| CS
+    CS -->|"sendMessage"| BG
+    POP -->|"chrome.storage.sync (userLocation)"| CS
+    BG -->|"Tier 1: Promise.allSettled"| FETCH
+    DNR -.->|"Set Origin/Referer"| FETCH
+    BG -->|"Tier 2 Fallback: GET /compare"| CFW
+    CFW <-->|"Cache 3h + Pre-scrape + CB"| KV
+    CFW --> CFM
+    W_DEPLOY -->|"wrangler-action + KV PUT"| CFW
+    W_SCRAPE -->|"KV PUT prescrape:* (Zero Git Commit)"| KV
+    BG -->|"GET /selectors & /releases/latest"| W_REL
 ```
 
 ### Alur Kerja Terhubung (Step-by-Step)
-1. **Deteksi PDP & Pembacaan Varian Aktif (`content.js`):**
-   - Saat user membuka Tokopedia, Shopee, atau Lazada, hook `history.pushState`/`replaceState`, `popstate`, dan `MutationObserver` ringan (hanya memicu jika `window.location.href !== lastProcessedUrl`) menjalankan `evaluatePage()`.
-   - `isProductDetailPage()` memastikan widget hanya muncul di Halaman Produk (PDP) dan otomatis dicabut di Beranda/Pencarian/Keranjang/Checkout.
-   - `loadRemoteSelectors()` mengambil selector terbaru dari `background.js` (`selectors.json`), lalu `extractProductInfo()` membaca harga varian yang sedang dipilih user di DOM terlebih dahulu sebelum fallback ke JSON-LD dan `document.title`.
-2. **Riwayat Harga Lokal & Deteksi Diskon Palsu (`content.js` -> `background.js`):**
-   - Jika `currentPrice > 0`, `content.js` mengirim `RECORD_PRICE_SNAPSHOT` ke `background.js`.
-   - `recordPriceSnapshot()` menyimpan hingga 500 produk (FIFO) dan 30 snapshot per URL ternormalisasi di `chrome.storage.local` (`price_history_v1`), lalu mengembalikan statistik naik/turun/terendah tercatat untuk ditampilkan di header widget.
-3. **Cache Sesi, Request Coalescing & Circuit Breaker (`background.js`):**
-   - `content.js` mengirim `COMPARE_PRICES`. `background.js` memeriksa cache di `chrome.storage.session` (TTL 30 menit).
-   - Jika miss, `inFlightRequests` menggabungkan request paralel identik (*request coalescing*).
-   - `executeStandaloneCompare()` mengecek `allowCircuitRequest()` per marketplace. Jika sebuah marketplace gagal 3x berturut-turut, circuit terbuka (`OPEN`) selama 5 menit dan dilewati otomatis.
-4. **Direct Marketplace Fetching (`fetcher.js`):**
-   - `searchTokopedia`, `searchShopee`, dan `searchLazada` berjalan paralel via `Promise.allSettled`, masing-masing dengan `AbortController` timeout **8 detik** dan `credentials: "include"` agar memakai sesi login browser user.
-   - Jika 1 marketplace gagal/CAPTCHA/login-wall, hasilnya tetap dikembalikan dari marketplace lain dengan `partial: true` dan `failed_sources: [...]`.
-5. **4-Layer Pure JS Deterministic Matching (`matcher.js`):**
-   - `matchProductsWithTelemetry()` menyaring kandidat mentah melalui Anchor-Price Filter (`40%–160%`), Negative Keyword Gate, Unit Equivalence + Variant Tier + Model Code + Multi-Pack Guard, dan Pure JS Levenshtein `tokenSetRatio`/`tokenSortRatio` (`>= 0.65`).
-6. **Render UX & Watchlist (`content.js` + `popup.js`):**
-   - `content.js` merender hasil di Shadow DOM lengkap dengan badge **Hemat Rp... (-X%)**, badge lokasi (`Lokal` / `Satu Pulau` terhadap `userLocation`), filter **Official / Mall Saja**, toggle **Termurah** vs **Paling Cocok**, input edit kata kunci, tombol **Pantau** (Watchlist 6 jam + `chrome.notifications`), tombol **Salin** 1-klik, dan shortcut `Alt + C`.
+1. **Deteksi PDP & Klik Varian (`content.js`):**
+   - `evaluatePage()` memeriksa `isProductDetailPage()`. Jika berada di PDP, `loadRemoteSelectors()` mengambil selector dari Cloudflare Worker `/selectors` atau GitHub `raw.githubusercontent.com` (fallback `DEFAULT_SELECTORS`).
+   - `extractProductInfo()` membaca harga varian aktif di DOM (`[data-testid="lblPDPDetailProductPrice"]`, `[data-testid="pdpProductPrice"]`) terlebih dahulu sebelum fallback ke JSON-LD.
+   - Listener `document.addEventListener("click")` (debounce 500ms) mendeteksi perubahan varian di PDP meski tanpa perubahan URL penuh, lalu memperbarui `currentPrice` dan memicu perbandingan ulang.
+2. **Tier 1 Direct Session (`background.js` -> `fetcher.js` + `rules.json`):**
+   - `background.js` mengecek `chrome.storage.session` (cache hasil 30 menit) dan *in-flight coalescing* (`inFlightRequests`).
+   - `chrome.storage.session` menyimpan status Circuit Breaker (`circuit_breaker_v1`) per marketplace agar persisten meski Service Worker tidur setelah 30 detik idle.
+   - Untuk marketplace yang circuit-nya `CLOSED`/`HALF_OPEN`, `fetcher.js` melakukan direct fetch dengan `credentials: "include"` dibantu aturan `rules.json` (`Origin`/`Referer`) dengan timeout 8 detik.
+3. **Tier 2 Cloudflare Edge Fallback (`background.js` -> `worker/src/index.js` -> `CEKHARGA_KV`):**
+   - Jika satu atau lebih marketplace gagal/timeout/terkena login-wall di Tier 1, `background.js` otomatis memanggil `EDGE_WORKER_URL/compare?...&marketplaces=<failed_list>`.
+   - `worker/src/index.js` memvalidasi `Origin` (`chrome-extension://...`), mengecek `CEKHARGA_KV` (`cmp:*` dan `prescrape:*`), menjalankan edge fetcher jika perlu, menyaring via `worker/src/matcher.js`, dan mengembalikan hasil JSON.
+4. **4-Layer Zero-AI Deterministic Matcher (`extension/matcher.js` & `worker/src/matcher.js`):**
+   - Menyaring outlier harga (`40%–160%`), kata jebakan aksesoris/bekas/DP, kesetaraan satuan (`1kg == 1000g`, `1l == 1000ml`, `1tb == 1000gb`), sufiks varian (`nc`, `pro`, `max`, dll.), kode model alfanumerik, multi-pack/bundling, dan skor `tokenSetRatio` + `tokenSortRatio` (`>= 0.65`).
+5. **Riwayat Harga, Watchlist & UX (`content.js` + `background.js` + `popup.js`):**
+   - Riwayat harga lokal FIFO (500 produk, 30 snapshot/URL) mendeteksi kenaikan/penurunan harga (*fake discount detector*).
+   - Watchlist (maks 25 item) mengecek turun harga tiap 6 jam via `chrome.alarms` dan mengirim `chrome.notifications`.
+   - Widget menampilkan badge **Hemat Rp... (-X%)**, badge lokasi (`Lokal`/`Satu Pulau`), filter **Official / Mall Saja**, toggle **Termurah** vs **Paling Cocok**, tombol **Salin** 1-klik, dan shortcut `Alt + C`.
 
 ---
 
-## 3. Penjelasan Rinci Setiap File & Fungsi (`/extension`)
+## 3. Penjelasan Rinci File & Fungsi Ekstensi (`/extension`)
 
 ### 3.1 `extension/manifest.json`
-- **`manifest_version: 3`**: Standar ekstensi Chromium MV3.
-- **`permissions`**:
-  - `"storage"`: Untuk `chrome.storage.session` (cache hasil 30 menit), `chrome.storage.sync` (`userLocation`, `githubRepo`), dan `chrome.storage.local` (`price_history_v1`, `watchlist_v1`, cache update & selector 24 jam).
-  - `"tabs"`: Membuka tab pencarian Mode Cepat dan tab produk termurah saat notifikasi watchlist diklik.
-  - `"alarms"`: Menjalankan alarm update harian dan alarm pengecekan watchlist setiap 6 jam.
-  - `"notifications"`: Menampilkan notifikasi desktop saat harga turun mencapai target watchlist.
-- **`host_permissions`**: Memberikan akses jaringan langsung bebas CORS dari Service Worker hanya ke:
-  - `https://*.tokopedia.com/*`, `https://gql.tokopedia.com/*`
-  - `https://*.shopee.co.id/*`
-  - `https://*.lazada.co.id/*`
-  - `https://api.github.com/*`, `https://raw.githubusercontent.com/*`
-- **`background`**: `{ "service_worker": "background.js", "type": "module" }`.
-- **`content_scripts`**: Menyuntikkan `content.js` pada `document_idle` di ketiga marketplace.
+- `permissions`: `storage`, `tabs`, `alarms`, `notifications`, `declarativeNetRequestWithHostAccess`.
+- `host_permissions`: `https://*.tokopedia.com/*`, `https://gql.tokopedia.com/*`, `https://*.shopee.co.id/*`, `https://*.lazada.co.id/*`, `https://*.workers.dev/*`, `https://api.github.com/*`, `https://raw.githubusercontent.com/*`.
+- `declarative_net_request`: Mendaftarkan `rules.json` (`id: "marketplace_headers"`).
+- `background`: Service Worker ES Module (`background.js`).
 
-### 3.2 `extension/fetcher.js` (Direct Marketplace Fetcher)
-- **Konstanta:** `FETCH_TIMEOUT_MS = 8000` (batas timeout 8 detik per marketplace).
-- **Fungsi Helper:**
-  - `parseIdr(value)`: Mengonversi angka atau string Rupiah menjadi integer IDR.
-  - `fetchWithTimeout(url, options)`: Membungkus `fetch()` dengan `credentials: "include"` dan `AbortController` 8 detik; melempar error jika status HTTP bukan 2xx.
-- **Fungsi Ekspor:**
-  1. `searchTokopedia(query)`: Mengirim `POST` GraphQL `SearchProductQueryV4` ke `https://gql.tokopedia.com/graphql/SearchProductQueryV4` dan memetakan 15 produk ke format standar (`id`, `marketplace`, `title`, `price`, `original_price`, `discount_percent`, `shop_name`, `shop_location`, `is_official`, `url`, `image_url`).
-  2. `searchLazada(query)`: Mengirim `GET` ke `https://www.lazada.co.id/catalog/?ajax=true&q=...&sort=priceasc` dan mem-parse `mods.listItems` (menghitung diskon, mendeteksi badge LazMall, menormalisasi URL protokol `//`).
-  3. `searchShopee(query)`: Mengirim `GET` ke `https://shopee.co.id/api/v4/search/search_items?...` dengan `credentials: "include"` dan `X-Requested-With: XMLHttpRequest`, mengonversi harga skala `100000` Shopee menjadi IDR, dan memetakan hingga 15 item.
+### 3.2 `extension/rules.json`
+Aturan statis `declarativeNetRequest`:
+- Rule 1 (`||gql.tokopedia.com/`): Set `Origin: https://www.tokopedia.com`, `Referer: https://www.tokopedia.com/`.
+- Rule 2 (`||shopee.co.id/api/v4/`): Set `Origin: https://shopee.co.id`, `Referer: https://shopee.co.id/`.
+- Rule 3 (`||www.lazada.co.id/catalog/`): Set `Referer: https://www.lazada.co.id/`.
 
-### 3.3 `extension/matcher.js` (Pure JS 4-Layer Zero-AI Deterministic Matcher)
-- **Konstanta:** `ANCHOR_MIN_RATIO = 0.40`, `ANCHOR_MAX_RATIO = 1.60`, `MIN_MATCH_SCORE = 0.65`, `TRAP_KEYWORDS`, `NOISE_WORDS`, `VARIANT_SUFFIXES`, `SPEC_REGEX`, `MODEL_CODE_REGEX`, `BUNDLE_KW_REGEX`, `BUNDLE_COUNT_REGEXES`.
-- **Fungsi-fungsi:**
-  1. `formatNum(val)`: Memformat angka float konversi satuan tanpa `.0` berlebih.
-  2. `normalizeText(text)`: Membersihkan tag kurung `[...]`, tanda baca, dan `NOISE_WORDS`.
-  3. `extractSpecs(text)`: Mengekstrak satuan ukuran dan mengonversi kesetaraan (`1kg -> 1000g`, `1l/1liter -> 1000ml`, `1tb -> 1000gb`, `gr/gram -> g`).
-  4. `extractModelCodes(text)`: Mengekstrak kode model alfanumerik (`r50i`, `g304`, `s24`, `xm5`) sambil mengecualikan token satuan dan multi-pack.
-  5. `extractVariantSuffixes(text)`: Mengekstrak sufiks tier hardware (`nc`, `anc`, `pro`, `plus`, `max`, `ultra`, `mini`, `lite`, `se`, `fe`, `ti`, `super`, `gt`, `evo`).
-  6. `extractBundleInfo(text)` & `hasBundleMismatch(sourceRaw, candidateRaw)`: Mendeteksi multi-pack/bundling (`2pcs`, `isi 3`, `paket 2`, `x2`, `bundling`, `combo`, `buy 1 get 1`) dan menolak jika berlawanan dengan produk satuan atau jumlah paket berbeda.
-  7. `hasTrapMismatch(sourceRaw, candidateRaw)`: Menolak kandidat dengan `TRAP_KEYWORDS` jika kata tersebut tidak ada di judul produk asal.
-  8. `levenshteinRatio(a, b)`, `tokenSortRatio(a, b)`, `tokenSetRatio(a, b)`: Implementasi murni JavaScript (tanpa library eksternal) untuk menghitung kemiripan token teks `[0..100]`.
-  9. `resolveAnchorPrice(candidates, currentPrice)`: Memakai `currentPrice` sebagai jangkar utama; fallback ke median harga kandidat jika `currentPrice <= 0`.
-  10. `matchProductsWithTelemetry(sourceTitle, candidates, currentPrice)`: Menjalankan ke-4 layer secara berurutan, mengisi `match_confidence` & `match_reason`, mengurutkan hasil dari `price` termurah, dan mengembalikan `{ results, anchorPrice, filter_stats }`.
+### 3.3 `extension/selectors.json`
+Menyimpan array selector fallback per marketplace (`tokopedia`, `shopee`, `lazada`) untuk `title`, `active_price`, dan `variant_label` (termasuk selector Tokopedia terverifikasi: `[data-testid="lblPDPDetailProductName"]`, `[data-testid="lblPDPDetailProductPrice"]`, `[data-testid="pdpProductPrice"]`, `[data-testid="pdpVariantTitle#0"]`, `[data-testid="btnVariantChipActiveSelected"]`).
 
-### 3.4 `extension/background.js` (Service Worker ES Module)
-- **State & Konstanta:** `DEFAULT_SETTINGS`, `SESSION_CACHE_TTL_MS` (30 menit), `UPDATE_CHECK_TTL_MS` (24 jam), `SELECTORS_CACHE_TTL_MS` (24 jam), `PRICE_SNAPSHOT_INTERVAL_MS` (12 jam), `CIRCUIT_FAILURE_THRESHOLD = 3`, `CIRCUIT_RECOVERY_MS` (5 menit), `inFlightRequests`, `circuitState`.
-- **Fungsi Circuit Breaker:** `getCircuitStatus(mp)`, `allowCircuitRequest(mp)`, `recordCircuitSuccess(mp)`, `recordCircuitFailure(mp)`.
-- **Fungsi Pencarian & Cache:**
-  - `makeCacheKey`, `getSessionCache`, `setSessionCache`: Manajemen cache `chrome.storage.session`.
-  - `executeStandaloneCompare(query, source, currentPrice, cacheKey)`: Menjalankan `searchTokopedia`, `searchShopee`, `searchLazada` via `Promise.allSettled` dengan perlindungan Circuit Breaker -> `matchProductsWithTelemetry()` -> simpan ke session cache jika tidak `partial`.
-  - `handleComparePrices(payload, bypassSessionCache)`: Mengelola lookup cache sesi dan *in-flight request coalescing*.
-  - `handleQuickCompare({ query, marketplaces })`: Membuka tab pencarian termurah di Tokopedia, Shopee, dan Lazada dengan sesi browser user.
-- **Fungsi Riwayat Harga & Watchlist:**
-  - `normalizeProductUrl(rawUrl)`: Menghapus query tracking dan hash dari URL PDP.
-  - `recordPriceSnapshot({ url, title, price, marketplace })`: Mengelola `price_history_v1` (FIFO maks 500 produk, maks 30 snapshot/URL, jeda 12 jam kecuali harga berubah).
-  - `getWatchlist()`, `addWatchlistItem(...)`, `removeWatchlistItem(id)`: CRUD daftar pantauan di `watchlist_v1` (maks 25 item).
-  - `runWatchlistCheck()`: Dipicu alarm 6 jam (`cekharga_watchlist_check`), mengecek item berurutan dengan jeda `sleep(2000)`, dan memanggil `chrome.notifications.create(...)` jika `price <= targetPrice`.
-- **Fungsi GitHub Bridge:**
-  - `compareSemver(a, b)`, `checkForUpdates(force)`, `updateActionBadge(hasUpdate)`: Cek rilis terbaru `andiarman/shop` (cache 24 jam) dan pasang badge `"NEW"`.
-  - `getRemoteSelectors(force)`: Ambil `extension/selectors.json` dari `raw.githubusercontent.com` (cache 24 jam, fallback `FALLBACK_SELECTORS`).
-- **Event Listeners:** `chrome.notifications.onClicked`, `chrome.runtime.onInstalled`, `chrome.runtime.onStartup`, `chrome.alarms.onAlarm`, dan `chrome.runtime.onMessage`.
+### 3.4 `extension/fetcher.js`
+- `parseIdr(value)`: Mengonversi harga angka/string ke integer IDR.
+- `fetchWithTimeout(url, options)`: Wrapper `fetch` dengan `credentials: "include"` dan `AbortController` timeout **8000 ms**.
+- `searchTokopedia(query)`: `POST https://gql.tokopedia.com/graphql/SearchProductV5Query` (`operationName: "SearchProductV5Query"`, `ob=3`, parsing `searchProductV5.data.products` dan `price.number`, `price.original`, `price.discountPercentage`, `shop.tier >= 3`).
+- `searchLazada(query)`: `GET https://www.lazada.co.id/catalog/?ajax=true&q=...&sort=priceasc`, parsing `mods.listItems`.
+- `searchShopee(query)`: `GET https://shopee.co.id/api/v4/search/search_items?...` (`credentials: "include"`, konversi skala `100000`).
 
-### 3.5 `extension/content.js` (Content Script + Shadow DOM Widget)
-- **Konstanta & Pemetaan:** `HOST_ID`, `LOADING_SLOW_THRESHOLD_MS` (4000ms), `DEFAULT_SELECTORS`, `REGION_ISLAND_MAP` (pemetaan kota/provinsi Indonesia ke pulau: `jawa`, `sumatra`, `kalimantan`, `sulawesi`, `bali_nustra`, `maluku_papua`).
-- **Fungsi Deteksi & Ekstraksi:**
-  - `loadRemoteSelectors()`, `loadUserLocation()`, `queryFirstText(selectors)`.
-  - `detectMarketplace(hostname)`, `isProductDetailPage(urlString, marketplace)`.
-  - `cleanProductTitle(rawTitle)`, `parseIdrPrice(text)`, `extractProductInfo(marketplace)` (DOM harga varian aktif terlebih dahulu -> JSON-LD -> `document.title`).
-- **Fungsi UI & Fitur UX:**
-  - `ensureShadowWidget()`: Merender Shadow DOM terisolasi (`:host { all: initial; }`) dengan header aksi (`Salin`, `Pantau`, `Refresh`, `_`), strip riwayat harga, form mini Pantau Harga, input edit query + tombol `Cari`, tombol Mode Cepat, chip toggle `Official / Mall Saja`, dan toggle urutan `Termurah` vs `Paling Cocok`.
-  - `updatePriceHistoryBadge(shadow)`: Memanggil `RECORD_PRICE_SNAPSHOT` dan menampilkan indikator naik/turun/terendah tercatat.
-  - `runLiveCompare(shadow)` & `renderApiResults(container, data, fromSessionCache)`: Menampilkan hasil lengkap dengan `renderPriceDiffBadge()` (`Hemat Rp... (-X%)`), `getLocationBadge()` (`Lokal` / `Satu Pulau`), dan `match_confidence`.
-  - `evaluatePage()`, `scheduleEvaluation()`, listener `Alt + C`, hook `history.pushState`/`replaceState`, `popstate`, dan `MutationObserver` ringan berbasis perubahan URL.
+### 3.5 `extension/matcher.js`
+- `normalizeText(text)`, `extractSpecs(text)`, `extractModelCodes(text)`, `extractVariantSuffixes(text)`, `extractBundleInfo(text)`, `hasBundleMismatch(sourceRaw, candidateRaw)`, `hasTrapMismatch(sourceRaw, candidateRaw)`.
+- `levenshteinRatio(a, b)`, `tokenSortRatio(a, b)`, `tokenSetRatio(a, b)`.
+- `resolveAnchorPrice(candidates, currentPrice)` & `matchProductsWithTelemetry(sourceTitle, candidates, currentPrice)`.
 
-### 3.6 `extension/popup.html` & `extension/popup.js`
-- `popup.html`: Form input `Kota / Provinsi Tujuan` (`#user-location`), `GitHub Repo` (`#github-repo`), seksi `Daftar Pantauan Turun Harga` (`#watchlist-list`), banner update (`#update-banner`), serta tombol `Cek Update GitHub` dan `Hapus Cache`.
-- `popup.js`: Memuat pengaturan dari `chrome.storage.sync`, merender daftar pantauan (`renderWatchlist`), menyimpan pengaturan (`userLocation`, `githubRepo`), dan memicu `CHECK_UPDATE` / `CLEAR_SESSION_CACHE` / `REMOVE_WATCHLIST`.
+### 3.6 `extension/background.js`
+- **Konstanta:** `EDGE_WORKER_URL`, `GITHUB_REPO` (`"andiarman/shop"`), `CIRCUIT_STORAGE_KEY = "circuit_breaker_v1"`, `CIRCUIT_FAILURE_THRESHOLD = 3`, `CIRCUIT_RECOVERY_MS = 300000`.
+- **Circuit Breaker Persisten:** `loadCircuitMap()`, `saveCircuitMap(map)`, `isCircuitAllowed(entry)`, `recordCircuitOutcome(mp, success)` di `chrome.storage.session`.
+- **Hybrid Orchestration:** `fetchFromEdgeFallback(query, source, currentPrice, targetMarketplaces)`, `executeHybridCompare(...)`, `handleComparePrices(...)`, `handleQuickCompare(...)`.
+- **History & Watchlist:** `normalizeProductUrl`, `recordPriceSnapshot`, `getWatchlist`, `addWatchlistItem`, `removeWatchlistItem`, `runWatchlistCheck`.
+- **Remote Config & Update:** `compareSemver`, `checkForUpdates`, `updateActionBadge`, `getRemoteSelectors` (mencoba `EDGE_WORKER_URL/selectors` -> `raw.githubusercontent.com` -> `FALLBACK_SELECTORS`).
 
-### 3.7 `extension/selectors.json` & `.github/workflows/release-extension.yml`
-- `selectors.json`: Daftar CSS selector fallback (`title`, `active_price`, `variant_label`) untuk `tokopedia`, `shopee`, dan `lazada`.
-- `release-extension.yml`: Workflow GitHub Actions yang berjalan saat push tag `v*`, memvalidasi `extension/manifest.json` (`manifest_version == 3`, kecocokan versi tag), mengompres `/extension` menjadi `cekharga-extension-vX.X.X.zip`, dan mempublikasikannya ke GitHub Releases via `softprops/action-gh-release@v3`.
+### 3.7 `extension/content.js`
+- `loadRemoteSelectors()`, `loadUserLocation()`, `detectIsland(locationStr)`, `getLocationBadge(shopLocation)`, `queryFirstText(selectors)`.
+- `detectMarketplace(hostname)`, `isProductDetailPage(urlString, marketplace)`, `cleanProductTitle(rawTitle)`, `parseIdrPrice(text)`, `extractProductInfo(marketplace)`.
+- `ensureShadowWidget()`, `updatePriceHistoryBadge(shadow)`, `runLiveCompare(shadow)`, `renderPriceDiffBadge(itemPrice, anchorPrice)`, `renderApiResults(container, data, fromSessionCache)`.
+- `evaluatePage()`, `scheduleEvaluation()`, listener `click` varian (500ms debounce), shortcut `Alt + C`, hook `pushState`/`replaceState`/`popstate`, dan `MutationObserver` ringan berbasis perubahan URL.
+
+### 3.8 `extension/popup.html` & `extension/popup.js`
+- UI Zero-Key: badge `Mode Hybrid: Direct + Edge Aktif`, input `Kota / Provinsi Tujuan` (`userLocation`), `Daftar Pantauan Turun Harga` (`renderWatchlist`), banner update GitHub, tombol `Cek Update GitHub`, dan `Hapus Cache`.
+
+---
+
+## 4. Penjelasan Rinci Cloudflare Edge Engine (`/worker`)
+
+### 4.1 `worker/wrangler.toml` & `worker/package.json`
+- `wrangler.toml`: Konfigurasi Worker `cekharga-id-edge` (`compatibility_date = "2026-12-30"`), `observability` & `traces` aktif, binding KV `CEKHARGA_KV`, dan variabel `ALLOWED_EXTENSION_ID`.
+
+### 4.2 `worker/src/index.js`
+- `isAllowedExtensionOrigin(origin, env)`: Menolak akses tanpa `Origin` `chrome-extension://...` dengan HTTP `403` body kosong.
+- `checkEdgeRateLimit(kv, ip)`: Rate limit berbasis KV (`rate:<ip>:<minute>`, maks 60 req/menit).
+- `allowCircuit(kv, mp)` & `recordCircuit(kv, mp, success)`: Circuit Breaker persisten di `CEKHARGA_KV` (`cb:<mp>`, 3x gagal -> open 5 menit).
+- `edgeFetchTokopedia(query)`, `edgeFetchLazada(query)`, `edgeFetchShopee(query)`: Fetcher edge dengan timeout 7 detik.
+- Handler `fetch(request, env)`: Melayani `GET /selectors` dan `GET /compare` (KV cache 3 jam + data `prescrape:*` + live edge fallback + `matchProductsWithTelemetry`).
+
+### 4.3 `worker/src/matcher.js`
+- Salinan modul 4-Layer Zero-AI Deterministic Matcher untuk runtime Cloudflare Workers.
+
+---
+
+## 5. Penjelasan Rinci GitHub Actions & Scraper (`/.github/workflows/` & `/scripts`)
+
+1. **`.github/workflows/deploy-cloudflare.yml`:**
+   - Trigger push ke `main` pada `worker/**` atau `extension/selectors.json`.
+   - Deploy Worker via `cloudflare/wrangler-action@v3` dan upload `extension/selectors.json` ke KV (`selectors_config`).
+2. **`.github/workflows/stealth-scraper.yml` & `scripts/stealth_scraper.mjs`:**
+   - Trigger cron tiap 6 jam (`0 */6 * * *`) + `workflow_dispatch`.
+   - Menjalankan Playwright Stealth untuk kata kunci populer dan menyetor hasil langsung ke `CEKHARGA_KV` (`prescrape:<normQ>`, TTL 6 jam) via Cloudflare REST API tanpa `git commit`.
+3. **`.github/workflows/release-extension.yml`:**
+   - Trigger push tag `v*`, memvalidasi `extension/manifest.json`, mengompres `/extension` ke `cekharga-extension-vX.X.X.zip`, dan menerbitkan GitHub Release.
