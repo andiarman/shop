@@ -1,0 +1,77 @@
+name: Release Chrome/Brave Extension
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  validate-and-release:
+    name: Validate Manifest & Publish Extension Zip
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Validate manifest.json and Version Tag
+        id: validate
+        run: |
+          python3 - <<'EOF'
+          import json
+          import os
+          import sys
+
+          manifest_path = os.path.join("extension", "manifest.json")
+          if not os.path.isfile(manifest_path):
+              print(f"ERROR: {manifest_path} not found.", file=sys.stderr)
+              sys.exit(1)
+
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              manifest = json.load(f)
+
+          if manifest.get("manifest_version") != 3:
+              print("ERROR: manifest_version must be 3.", file=sys.stderr)
+              sys.exit(1)
+
+          required_keys = ["name", "version", "permissions", "host_permissions", "background", "action"]
+          missing = [k for k in required_keys if k not in manifest]
+          if missing:
+              print(f"ERROR: Missing required keys in manifest.json: {missing}", file=sys.stderr)
+              sys.exit(1)
+
+          ext_version = manifest["version"]
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          tag_version = ref_name.lstrip("v")
+
+          if tag_version and ext_version != tag_version:
+              print(
+                  f"ERROR: Git tag version ({tag_version}) does not match manifest.json version ({ext_version}).",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(f"Validated manifest.json v{ext_version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={ext_version}\n")
+              out.write(f"zip_name=cekharga-extension-v{ext_version}.zip\n")
+          EOF
+
+      - name: Package Extension into Zip
+        run: |
+          cd extension
+          zip -r "../${{ steps.validate.outputs.zip_name }}" . -x "*.DS_Store" -x "__MACOSX/*"
+          cd ..
+          ls -lh "${{ steps.validate.outputs.zip_name }}"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: ${{ steps.validate.outputs.zip_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
