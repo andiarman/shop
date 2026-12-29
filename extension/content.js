@@ -494,6 +494,29 @@
           border: 1px solid #fecaca;
           text-align: left;
         }
+        .status-safe-mode {
+          background: #f3f4f6;
+          color: #374151;
+          border: 1px solid #d1d5db;
+          text-align: left;
+        }
+        .risk-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+        .chip-warn {
+          background: #ffedd5;
+          color: #9a3412;
+          font-size: 10px;
+          font-weight: 700;
+          padding: 2px 6px;
+          border-radius: 5px;
+        }
+        .chip-perk {
+          background: #dbeafe;
+          color: #1e40af;
+          font-size: 10px;
+          font-weight: 700;
+          padding: 2px 6px;
+          border-radius: 5px;
+        }
         .results-list { display: flex; flex-direction: column; gap: 8px; }
         .result-card {
           border: 1px solid #e5e7eb;
@@ -879,7 +902,7 @@
     try {
       const res = await fetch(`https://gql.tokopedia.com/graphql/${operationName}`, {
         method: "POST",
-        credentials: "include",
+        credentials: "omit",
         headers: {
           "Content-Type": "application/json",
           "Accept": "application/json",
@@ -888,10 +911,15 @@
         body: JSON.stringify(payload),
         signal: controller.signal
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        return { _httpError: `HTTP ${res.status}` };
+      }
       const json = await res.json();
       return Array.isArray(json) ? json[0] : json;
-    } catch {
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        return { _httpError: "Timeout (8s)" };
+      }
       return null;
     } finally {
       clearTimeout(timerId);
@@ -931,18 +959,28 @@
       { operationName: "SearchProductV5Query", variables: { params }, query: gqlQuery }
     ]);
 
-    const products = root?.data?.searchProductV5?.data?.products;
-    if (!Array.isArray(products) || products.length === 0) return null;
+    if (root?._httpError) {
+      return { candidates: null, error: root._httpError };
+    }
 
-    return products.slice(0, 15).map((p) => {
+    const products = root?.data?.searchProductV5?.data?.products;
+    if (!Array.isArray(products) || products.length === 0) {
+      return { candidates: null, error: "" };
+    }
+
+    const candidates = products.slice(0, 15).map((p) => {
       const price = parseIdrPrice(p.price?.number ?? p.price?.text ?? p.price);
       const orig = parseIdrPrice(p.price?.original) || price;
       const tier = Number(p.shop?.tier || 0);
       const labels = Array.isArray(p.labelGroups) ? p.labelGroups : [];
-      const isPlus = labels.some((l) => /plus/i.test(`${l.title || ""} ${l.type || ""}`));
+      const labelTextAll = labels.map((l) => `${l.title || ""} ${l.type || ""}`).join(" ");
+      const isPlus = /plus/i.test(labelTextAll);
       const isFreeShipping =
         Boolean(p.freeShipping?.isFreeShipping) ||
-        labels.some((l) => /bebas\s*ongkir|free\s*shipping/i.test(l.title || ""));
+        /bebas\s*ongkir|free\s*shipping/i.test(labelTextAll);
+      const isPreOrder = /\b(po|pre[\s-]*order)\b/i.test(labelTextAll) || /\b(po|pre[\s-]*order)\b/i.test(p.name || "");
+      const hasVoucher = /\b(cashback|voucher|kupon|hemat)\b/i.test(labelTextAll);
+      const hasWholesaleLabel = /\bgrosir\b/i.test(labelTextAll);
       const soldLabel = labels.find((l) => l.position === "ri_product_credibility" || /terjual/i.test(l.title || ""));
       const soldText = String(soldLabel?.title || "").trim();
 
@@ -965,6 +1003,15 @@
         sold_count: parseSoldCount(soldText),
         is_plus: isPlus,
         is_free_shipping: isFreeShipping,
+        isPreOrder,
+        preorderDuration: isPreOrder ? "PO" : "",
+        hasVoucher,
+        hasWholesaleLabel,
+        wholesale: [],
+        stock: null,
+        weightGrams: 0,
+        shopLastOnline: "",
+        shopProcessingTime: "",
         shop_name: String(p.shop?.name || "Tokopedia Seller").trim(),
         shop_location: String(p.shop?.city || "").trim(),
         shop_tier: tier,
@@ -975,26 +1022,46 @@
         image_url: String(p.imageUrl || "").trim()
       };
     }).filter((item) => item.title && item.price > 0 && item.url);
+
+    return { candidates, error: "" };
+  }
+
+  function normalizeUrlPath(raw) {
+    try {
+      const u = new URL(raw);
+      return `${u.origin}${u.pathname}`.replace(/\/+$/, "");
+    } catch {
+      return String(raw || "").split("?")[0];
+    }
   }
 
   async function fetchDetailAndReviewsFromPage(candidate) {
     let detail = null;
     let reviews = null;
 
+    // Passive State Reading: never fire PDPGetLayoutQuery for the currently open PDP URL
+    const isSameOpenPage = normalizeUrlPath(candidate.url) === normalizeUrlPath(window.location.href);
+
     try {
       const parsed = new URL(candidate.url);
       const segs = parsed.pathname.split("/").filter(Boolean);
-      if (segs.length >= 2) {
+      if (!isSameOpenPage && segs.length >= 2) {
         const pdpQuery = `
           query PDPGetLayoutQuery($shopDomain: String, $productKey: String, $layoutID: String, $apiVersion: Float) {
             pdpGetLayout(shopDomain: $shopDomain, productKey: $productKey, layoutID: $layoutID, apiVersion: $apiVersion) {
               basicInfo {
                 id: productID
                 shopName
+                weight
+                weightUnit
+                isPreOrder
                 txStats { countSold itemSoldFmt transactionSuccess transactionReject }
               }
               components {
+                name
+                type
                 data {
+                  ... on ProductDetail { content { title subtitle } }
                   ... on ProductVariant {
                     variants {
                       name
@@ -1004,6 +1071,7 @@
                       productID productName price stock { stock } optionName
                     }
                   }
+                  ... on ProductWholesale { wholesale { minQty price } }
                 }
               }
             }
@@ -1018,12 +1086,50 @@
         ]);
         const layout = pdpRoot?.data?.pdpGetLayout;
         if (layout) {
+          const basic = layout.basicInfo || {};
+          const rawWeight = Number(basic.weight || 0);
+          const weightUnit = String(basic.weightUnit || "GR").toLowerCase();
+          const weightGrams = weightUnit.includes("kg") ? Math.round(rawWeight * 1000) : Math.round(rawWeight);
+
           const variants = [];
+          const wholesale = [];
+          let isPreOrder = Boolean(basic.isPreOrder);
+          let preorderDuration = "";
+          let shopLastOnline = "";
+          let shopProcessingTime = "";
+          let hasVoucher = false;
+          let activeStock = null;
+
           for (const comp of layout.components || []) {
+            const cname = String(comp.name || comp.type || "").toLowerCase();
+            if (cname.includes("voucher") || cname.includes("promo")) hasVoucher = true;
+
             for (const d of comp.data || []) {
+              if (Array.isArray(d.wholesale)) {
+                for (const w of d.wholesale) {
+                  const minQty = Number(w.minQty || 0);
+                  const wPrice = parseIdrPrice(w.price);
+                  if (minQty >= 2 && wPrice > 0) wholesale.push({ minQty, price: wPrice });
+                }
+              }
+              if (Array.isArray(d.content)) {
+                for (const row of d.content) {
+                  const t = String(row.title || "").toLowerCase();
+                  const sub = String(row.subtitle || "").trim();
+                  if (t.includes("pre-order") || t.includes("preorder")) {
+                    isPreOrder = true;
+                    preorderDuration = sub || "Pre-Order";
+                  } else if (t.includes("online")) {
+                    shopLastOnline = sub;
+                  } else if (t.includes("proses") || t.includes("pesanan")) {
+                    shopProcessingTime = sub;
+                  }
+                }
+              }
               if (Array.isArray(d.children) && d.children.length > 0) {
                 for (const c of d.children) {
                   const stockNum = Number(c.stock?.stock ?? 0);
+                  if (activeStock === null && stockNum > 0) activeStock = stockNum;
                   variants.push({
                     name: Array.isArray(c.optionName) ? c.optionName.join(" / ") : String(c.productName || "Varian"),
                     price: parseIdrPrice(c.price),
@@ -1035,6 +1141,7 @@
                 for (const vg of d.variants) {
                   for (const opt of vg.option || []) {
                     const stockNum = Number(opt.stock?.stock ?? 0);
+                    if (activeStock === null && stockNum > 0) activeStock = stockNum;
                     variants.push({
                       name: String(opt.name || vg.name || "Varian"),
                       price: parseIdrPrice(opt.price),
@@ -1047,11 +1154,33 @@
             }
           }
           detail = {
-            productId: String(layout.basicInfo?.id || ""),
-            txStats: layout.basicInfo?.txStats || {},
+            productId: String(basic.id || ""),
+            weightGrams,
+            isPreOrder,
+            preorderDuration: isPreOrder ? (preorderDuration || "Pre-Order") : "",
+            stock: activeStock,
+            shopLastOnline: shopLastOnline || "Aktif",
+            shopProcessingTime: shopProcessingTime || "-",
+            wholesale,
+            hasVoucher,
+            txStats: basic.txStats || {},
             variants
           };
         }
+      } else if (isSameOpenPage) {
+        detail = {
+          productId: String(candidate.product_id || ""),
+          weightGrams: 0,
+          isPreOrder: Boolean(candidate.isPreOrder),
+          preorderDuration: candidate.preorderDuration || "",
+          stock: null,
+          shopLastOnline: "Aktif",
+          shopProcessingTime: "-",
+          wholesale: [],
+          hasVoucher: Boolean(candidate.hasVoucher),
+          txStats: {},
+          variants: []
+        };
       }
     } catch {
       // Fallback handled by background.js
@@ -1130,7 +1259,8 @@
       if (msgEl) msgEl.textContent = "Mengambil data dari Tokopedia...";
     }, LOADING_SLOW_THRESHOLD_MS);
 
-    const preFetchedCandidates = await fetchTokopediaFromPageContext(currentWidgetState.cleanedTitle);
+    const { candidates: preFetchedCandidates, error: pageError } =
+      await fetchTokopediaFromPageContext(currentWidgetState.cleanedTitle);
 
     chrome.runtime.sendMessage(
       {
@@ -1139,7 +1269,8 @@
           query: currentWidgetState.cleanedTitle,
           source: "tokopedia",
           currentPrice: currentWidgetState.currentPrice,
-          preFetchedCandidates
+          preFetchedCandidates,
+          pageError
         }
       },
       (res) => {
@@ -1150,6 +1281,11 @@
 
         if (chrome.runtime.lastError || !res) {
           container.innerHTML = `<div class="status-box status-err">Ekstensi gagal menghubungi service worker. Coba muat ulang halaman.</div>`;
+          return;
+        }
+
+        if (res.hardBackoff) {
+          container.innerHTML = `<div class="status-box status-safe-mode">Mode Aman Aktif (jeda sementara untuk melindungi koneksi). Gunakan tombol Mode Cepat di atas.</div>`;
           return;
         }
 
@@ -1177,8 +1313,18 @@
     return `<span class="more-expensive">Harga sama</span>`;
   }
 
+  function renderRiskChipsHtml(risks) {
+    const w = Array.isArray(risks?.warnings) ? risks.warnings : [];
+    const p = Array.isArray(risks?.perks) ? risks.perks : [];
+    if (w.length === 0 && p.length === 0) return "";
+    return `<div class="risk-chips">${
+      w.map((txt) => `<span class="chip-warn">${escapeHtml(txt)}</span>`).join("") +
+      p.map((txt) => `<span class="chip-perk">${escapeHtml(txt)}</span>`).join("")
+    }</div>`;
+  }
+
   function renderIntelligencePanel(panelEl, candidate, intel) {
-    const { detail, reviews, trust } = intel;
+    const { detail, reviews, trust, hiddenRisks } = intel;
     const variants = Array.isArray(detail?.variants) ? detail.variants : [];
     const tx = detail?.txStats || {};
 
@@ -1191,6 +1337,9 @@
       : `<span class="shop-meta">Produk tunggal / tidak ada varian terpisah.</span>`;
 
     const soldFmt = tx.itemSoldFmt || (tx.countSold > 0 ? `${tx.countSold}` : candidate.sold_text || "-");
+    const weightStr = detail?.weightGrams > 0 ? `${detail.weightGrams} gr` : "-";
+    const procStr = detail?.shopProcessingTime || "-";
+    const onlineStr = detail?.shopLastOnline || "Aktif";
     const negList = Array.isArray(reviews?.negativeReviews) ? reviews.negativeReviews : [];
     const posList = Array.isArray(reviews?.positiveReviews) ? reviews.positiveReviews : [];
 
@@ -1210,6 +1359,10 @@
       <div class="trust-banner trust-${escapeHtml(trust.status)}">
         <span>${escapeHtml(trust.label)}</span>
         <span>Risiko Negatif: ${trust.negativeRatio}%</span>
+      </div>
+      ${renderRiskChipsHtml(hiddenRisks)}
+      <div class="shop-meta">
+        <b>Berat:</b> ${escapeHtml(weightStr)} • <b>Proses Pesanan:</b> ${escapeHtml(procStr)} • <b>Status Toko:</b> ${escapeHtml(onlineStr)}
       </div>
       <div>
         <div class="shop-meta"><b>Daftar Varian & Harga Asli:</b></div>
@@ -1287,6 +1440,7 @@
       const statsRight = [ratingText, soldText].filter(Boolean).join(" • ");
       const discount = item.discount_percent > 0 ? ` (-${item.discount_percent}%)` : "";
       const diffBadge = renderPriceDiffBadge(item.price, anchorPrice);
+      const riskChipsHtml = renderRiskChipsHtml(item.hiddenRisks);
       const locBadge = getLocationBadge(item.shop_location);
       const shopMeta = item.shop_location ? `${item.shop_name} • ${item.shop_location}` : item.shop_name;
 
@@ -1305,6 +1459,7 @@
             <span class="price">${formatRupiah(item.price)}${escapeHtml(discount)}</span>
             ${diffBadge}
           </div>
+          ${riskChipsHtml}
           <div class="shop-row">
             <span class="shop-meta">${escapeHtml(shopMeta)}</span>
             ${locBadge}

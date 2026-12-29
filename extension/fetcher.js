@@ -1,5 +1,5 @@
-// CekHarga ID — Tokopedia Deep-Comparison Fetcher (extension/fetcher.js)
-// SearchProductV5Query + On-Demand PDPGetLayoutQuery + productReviewList / productRatingAndTopics
+// CekHarga ID — Tokopedia Safe Fetcher (extension/fetcher.js)
+// Uses credentials: "omit" to isolate user login cookies + Zero-Extra-Request hidden field extraction
 
 const FETCH_TIMEOUT_MS = 8000;
 
@@ -28,7 +28,7 @@ async function fetchGql(operationName, bodyPayload) {
   try {
     const response = await fetch(`https://gql.tokopedia.com/graphql/${operationName}`, {
       method: "POST",
-      credentials: "include",
+      credentials: "omit",
       headers: {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -60,11 +60,16 @@ export function mapSearchV5Products(products) {
       const originalPrice = parseIdr(p.price?.original) || price;
       const tier = Number(p.shop?.tier || 0);
       const labels = Array.isArray(p.labelGroups) ? p.labelGroups : [];
+      const labelTextAll = labels.map((l) => `${l.title || ""} ${l.type || ""}`).join(" ");
 
-      const isPlus = labels.some((l) => /plus/i.test(`${l.title || ""} ${l.type || ""}`));
+      const isPlus = /plus/i.test(labelTextAll);
       const isFreeShipping =
         Boolean(p.freeShipping?.isFreeShipping) ||
-        labels.some((l) => /bebas\s*ongkir|free\s*shipping/i.test(l.title || ""));
+        /bebas\s*ongkir|free\s*shipping/i.test(labelTextAll);
+      const isPreOrder = /\b(po|pre[\s-]*order)\b/i.test(labelTextAll) || /\b(po|pre[\s-]*order)\b/i.test(p.name || "");
+      const hasVoucher = /\b(cashback|voucher|kupon|hemat)\b/i.test(labelTextAll);
+      const hasWholesaleLabel = /\bgrosir\b/i.test(labelTextAll);
+
       const soldLabel = labels.find((l) => l.position === "ri_product_credibility" || /terjual/i.test(l.title || ""));
       const soldText = String(soldLabel?.title || "").trim();
 
@@ -87,6 +92,15 @@ export function mapSearchV5Products(products) {
         sold_count: parseSoldCount(soldText),
         is_plus: isPlus,
         is_free_shipping: isFreeShipping,
+        isPreOrder,
+        preorderDuration: isPreOrder ? "PO" : "",
+        hasVoucher,
+        hasWholesaleLabel,
+        wholesale: [],
+        stock: null,
+        weightGrams: 0,
+        shopLastOnline: "",
+        shopProcessingTime: "",
         shop_name: String(p.shop?.name || "Tokopedia Seller").trim(),
         shop_location: String(p.shop?.city || "").trim(),
         shop_tier: tier,
@@ -101,7 +115,7 @@ export function mapSearchV5Products(products) {
 }
 
 /**
- * Search Tokopedia via GraphQL SearchProductV5Query (top 15 products with rich badges).
+ * Search Tokopedia via GraphQL SearchProductV5Query (top 15 products, credentials: omit).
  */
 export async function searchTokopedia(query) {
   const gqlQuery = `
@@ -173,7 +187,8 @@ export async function searchTokopedia(query) {
 }
 
 /**
- * On-demand PDP Layout & Variant Matrix fetcher (PDPGetLayoutQuery).
+ * On-demand PDP Layout & Hidden Intelligence fetcher (credentials: omit).
+ * Extracts variants, stock, weight, preorder, wholesale, vouchers, shopLastOnline, shopProcessingTime.
  */
 export async function fetchTokopediaProductDetail(productUrl) {
   const parsed = new URL(productUrl);
@@ -191,6 +206,9 @@ export async function fetchTokopediaProductDetail(productUrl) {
           id: productID
           shopID
           shopName
+          weight
+          weightUnit
+          isPreOrder
           txStats {
             countSold
             itemSoldFmt
@@ -202,6 +220,12 @@ export async function fetchTokopediaProductDetail(productUrl) {
           name
           type
           data {
+            ... on ProductDetail {
+              content {
+                title
+                subtitle
+              }
+            }
             ... on ProductVariant {
               variants {
                 name
@@ -224,6 +248,12 @@ export async function fetchTokopediaProductDetail(productUrl) {
                 optionName
               }
             }
+            ... on ProductWholesale {
+              wholesale {
+                minQty
+                price
+              }
+            }
           }
         }
       }
@@ -233,32 +263,82 @@ export async function fetchTokopediaProductDetail(productUrl) {
   const root = await fetchGql("PDPGetLayoutQuery", [
     {
       operationName: "PDPGetLayoutQuery",
-      variables: {
-        shopDomain,
-        productKey,
-        layoutID: "",
-        apiVersion: 1
-      },
+      variables: { shopDomain, productKey, layoutID: "", apiVersion: 1 },
       query: gqlQuery
     }
   ]);
 
   const layout = root?.data?.pdpGetLayout;
   if (!layout) {
-    return { productId: "", txStats: {}, variants: [] };
+    return {
+      productId: "",
+      txStats: {},
+      variants: [],
+      wholesale: [],
+      weightGrams: 0,
+      isPreOrder: false,
+      preorderDuration: "",
+      stock: null,
+      shopLastOnline: "",
+      shopProcessingTime: "",
+      hasVoucher: false
+    };
   }
 
   const basic = layout.basicInfo || {};
   const txStats = basic.txStats || {};
+  const rawWeight = Number(basic.weight || 0);
+  const weightUnit = String(basic.weightUnit || "GR").toLowerCase();
+  const weightGrams = weightUnit.includes("kg") ? Math.round(rawWeight * 1000) : Math.round(rawWeight);
+
   const variants = [];
+  const wholesale = [];
+  let isPreOrder = Boolean(basic.isPreOrder);
+  let preorderDuration = "";
+  let shopLastOnline = "";
+  let shopProcessingTime = "";
+  let hasVoucher = false;
+  let activeStock = null;
 
   const components = Array.isArray(layout.components) ? layout.components : [];
   for (const comp of components) {
+    const compName = String(comp.name || comp.type || "").toLowerCase();
     const dataArr = Array.isArray(comp.data) ? comp.data : [];
+
+    if (compName.includes("voucher") || compName.includes("promo")) {
+      hasVoucher = true;
+    }
+
     for (const d of dataArr) {
+      if (Array.isArray(d.wholesale)) {
+        for (const w of d.wholesale) {
+          const minQty = Number(w.minQty || 0);
+          const price = parseIdr(w.price);
+          if (minQty >= 2 && price > 0) {
+            wholesale.push({ minQty, price });
+          }
+        }
+      }
+
+      if (Array.isArray(d.content)) {
+        for (const row of d.content) {
+          const t = String(row.title || "").toLowerCase();
+          const sub = String(row.subtitle || "").trim();
+          if (t.includes("pre-order") || t.includes("preorder")) {
+            isPreOrder = true;
+            preorderDuration = sub || "Pre-Order";
+          } else if (t.includes("online")) {
+            shopLastOnline = sub;
+          } else if (t.includes("proses") || t.includes("pesanan")) {
+            shopProcessingTime = sub;
+          }
+        }
+      }
+
       if (Array.isArray(d.children) && d.children.length > 0) {
         for (const child of d.children) {
           const stockNum = Number(child.stock?.stock ?? 0);
+          if (activeStock === null && stockNum > 0) activeStock = stockNum;
           const optLabel = Array.isArray(child.optionName)
             ? child.optionName.join(" / ")
             : String(child.productName || "Varian");
@@ -275,6 +355,7 @@ export async function fetchTokopediaProductDetail(productUrl) {
           const opts = Array.isArray(vGroup.option) ? vGroup.option : [];
           for (const opt of opts) {
             const stockNum = Number(opt.stock?.stock ?? 0);
+            if (activeStock === null && stockNum > 0) activeStock = stockNum;
             variants.push({
               productId: String(opt.productID || ""),
               name: String(opt.name || vGroup.name || "Varian"),
@@ -291,6 +372,14 @@ export async function fetchTokopediaProductDetail(productUrl) {
   return {
     productId: String(basic.id || ""),
     shopName: String(basic.shopName || ""),
+    weightGrams,
+    isPreOrder,
+    preorderDuration: isPreOrder ? (preorderDuration || "Pre-Order") : "",
+    stock: activeStock,
+    shopLastOnline: shopLastOnline || "Aktif",
+    shopProcessingTime: shopProcessingTime || "-",
+    wholesale,
+    hasVoucher,
     txStats: {
       countSold: Number(txStats.countSold || 0),
       itemSoldFmt: String(txStats.itemSoldFmt || ""),
@@ -302,7 +391,7 @@ export async function fetchTokopediaProductDetail(productUrl) {
 }
 
 /**
- * On-demand Product Reviews & Rating Distribution (productRatingAndTopics + productReviewList).
+ * On-demand Product Reviews & Rating Distribution (credentials: omit).
  */
 export async function fetchTokopediaReviews(productId) {
   const pid = String(productId || "").replace(/^tokped_/, "");
@@ -372,9 +461,7 @@ export async function fetchTokopediaReviews(productId) {
   if (Array.isArray(ratingData?.ratingDistribution)) {
     for (const d of ratingData.ratingDistribution) {
       const rate = Number(d.rate);
-      if (rate >= 1 && rate <= 5) {
-        distribution[rate] = Number(d.count || 0);
-      }
+      if (rate >= 1 && rate <= 5) distribution[rate] = Number(d.count || 0);
     }
   }
 

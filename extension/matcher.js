@@ -390,3 +390,55 @@ export function analyzeProductTrust(candidate, _detail, reviews) {
     redFlagsFound
   };
 }
+
+/**
+ * Deterministic Hidden Risks & Perks Evaluator (Zero-Extra-Request).
+ */
+export function evaluateHiddenRisks(product, detail = null) {
+  const warnings = [];
+  const perks = [];
+
+  const isPreOrder = Boolean(detail?.isPreOrder ?? product?.isPreOrder);
+  const preorderDuration = String(detail?.preorderDuration || product?.preorderDuration || "").trim();
+  if (isPreOrder) {
+    warnings.push(preorderDuration && preorderDuration !== "PO" ? `PO ${preorderDuration}` : "Pre-Order");
+  }
+
+  const lastOnline = String(detail?.shopLastOnline || product?.shopLastOnline || "").toLowerCase();
+  const daysMatch = lastOnline.match(/(\d+)\s*hari/);
+  if (
+    (daysMatch && parseInt(daysMatch[1], 10) > 7) ||
+    lastOnline.includes("bulan") ||
+    lastOnline.includes("tahun")
+  ) {
+    warnings.push("Toko Jarang Aktif");
+  }
+
+  const stock = detail?.stock ?? product?.stock;
+  if (typeof stock === "number" && stock > 0 && stock <= 3) {
+    warnings.push(`Stok Kritis (${stock})`);
+  }
+
+  const weightGrams = Number(detail?.weightGrams ?? product?.weightGrams ?? 0);
+  if (weightGrams >= 2000) {
+    const kg = (weightGrams / 1000).toFixed(1).replace(/\.0$/, "");
+    warnings.push(`Berat ${kg} kg (Cek Ongkir)`);
+  }
+
+  const wholesale = Array.isArray(detail?.wholesale) && detail.wholesale.length > 0
+    ? detail.wholesale
+    : (Array.isArray(product?.wholesale) ? product.wholesale : []);
+
+  if (wholesale.length > 0) {
+    const best = wholesale[0];
+    perks.push(`Grosir: Rp${Number(best.price).toLocaleString("id-ID")} (≥${best.minQty})`);
+  } else if (product?.hasWholesaleLabel) {
+    perks.push("Ada Harga Grosir");
+  }
+
+  if (detail?.hasVoucher || product?.hasVoucher) {
+    perks.push("Ada Voucher Toko");
+  }
+
+  return { warnings, perks };
+}

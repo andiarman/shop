@@ -6,7 +6,7 @@ import {
   fetchTokopediaReviews,
   searchTokopedia
 } from "./fetcher.js";
-import { analyzeProductTrust, matchProductsWithTelemetry } from "./matcher.js";
+import { analyzeProductTrust, evaluateHiddenRisks, matchProductsWithTelemetry } from "./matcher.js";
 
 const EDGE_WORKER_URL = "https://cekharga-id-edge.workers.dev";
 const GITHUB_REPO = "andiarman/shop";
@@ -19,6 +19,8 @@ const PRICE_SNAPSHOT_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
 const CIRCUIT_STORAGE_KEY = "circuit_breaker_v1";
 const CIRCUIT_FAILURE_THRESHOLD = 3;
 const CIRCUIT_RECOVERY_MS = 5 * 60 * 1000; // 5 minutes
+const HARD_BACKOFF_MS = 45 * 60 * 1000; // 45 minutes on HTTP 403 / 429
+const MAX_WATCHLIST_BATCH = 5;
 
 const UPDATE_ALARM_NAME = "cekharga_daily_update_check";
 const WATCHLIST_ALARM_NAME = "cekharga_watchlist_check";
@@ -83,9 +85,7 @@ function normalizeProductUrl(rawUrl) {
 async function loadCircuitMap() {
   const stored = await chrome.storage.session.get(CIRCUIT_STORAGE_KEY);
   return stored[CIRCUIT_STORAGE_KEY] || {
-    tokopedia: { failures: 0, openedAt: 0 },
-    shopee: { failures: 0, openedAt: 0 },
-    lazada: { failures: 0, openedAt: 0 }
+    tokopedia: { failures: 0, openedAt: 0, hardBackoffUntil: 0 }
   };
 }
 
@@ -93,20 +93,41 @@ async function saveCircuitMap(map) {
   await chrome.storage.session.set({ [CIRCUIT_STORAGE_KEY]: map });
 }
 
+async function getHardBackoffStatus(mp = "tokopedia") {
+  const map = await loadCircuitMap();
+  const entry = map[mp];
+  if (!entry || !entry.hardBackoffUntil) return { active: false, remainingMs: 0 };
+  const remaining = entry.hardBackoffUntil - Date.now();
+  if (remaining <= 0) {
+    entry.hardBackoffUntil = 0;
+    await saveCircuitMap(map);
+    return { active: false, remainingMs: 0 };
+  }
+  return { active: true, remainingMs: remaining };
+}
+
 function isCircuitAllowed(entry) {
-  if (!entry || !entry.openedAt) return true;
+  if (!entry) return true;
+  if (entry.hardBackoffUntil && Date.now() < entry.hardBackoffUntil) return false;
+  if (!entry.openedAt) return true;
   return Date.now() - entry.openedAt >= CIRCUIT_RECOVERY_MS;
 }
 
-async function recordCircuitOutcome(mp, success) {
+async function recordCircuitOutcome(mp, success, errorMessage = "") {
   const map = await loadCircuitMap();
-  const entry = map[mp] || { failures: 0, openedAt: 0 };
+  const entry = map[mp] || { failures: 0, openedAt: 0, hardBackoffUntil: 0 };
   if (success) {
-    map[mp] = { failures: 0, openedAt: 0 };
+    map[mp] = { failures: 0, openedAt: 0, hardBackoffUntil: 0 };
+  } else if (/HTTP\s*(403|429)/i.test(errorMessage)) {
+    map[mp] = {
+      failures: CIRCUIT_FAILURE_THRESHOLD,
+      openedAt: Date.now(),
+      hardBackoffUntil: Date.now() + HARD_BACKOFF_MS
+    };
   } else {
     const failures = (entry.failures || 0) + 1;
     const openedAt = failures >= CIRCUIT_FAILURE_THRESHOLD ? Date.now() : 0;
-    map[mp] = { failures, openedAt };
+    map[mp] = { failures, openedAt, hardBackoffUntil: entry.hardBackoffUntil || 0 };
   }
   await saveCircuitMap(map);
 }
@@ -140,8 +161,36 @@ async function setSessionCache(key, data) {
  * Tokopedia-Only Execution: searchTokopedia -> 4-Layer Deterministic Matcher.
  * Returns specific error reasons (HTTP 403, Timeout, JSON kosong, 0 produk lolos filter).
  */
-async function executeTokopediaCompare(query, source, currentPrice, cacheKey, preFetchedCandidates = null) {
+async function executeTokopediaCompare(query, source, currentPrice, cacheKey, preFetchedCandidates = null, pageError = "") {
   const started = Date.now();
+  const backoff = await getHardBackoffStatus("tokopedia");
+  if (backoff.active) {
+    return {
+      ok: false,
+      hardBackoff: true,
+      retryAfterMinutes: Math.ceil(backoff.remainingMs / 60000),
+      error: "Mode Aman Aktif (jeda sementara untuk melindungi koneksi)."
+    };
+  }
+
+  if (pageError && /HTTP\s*(403|429)/i.test(pageError)) {
+    await recordCircuitOutcome("tokopedia", false, pageError);
+    return {
+      ok: false,
+      hardBackoff: true,
+      retryAfterMinutes: 45,
+      error: `Mode Aman Aktif (${pageError}). Gunakan tombol Mode Cepat di atas.`
+    };
+  }
+
+  const circuitMap = await loadCircuitMap();
+  if (!isCircuitAllowed(circuitMap.tokopedia)) {
+    return {
+      ok: false,
+      error: "Koneksi Tokopedia dijeda sementara (5 menit) karena error berulang. Gunakan Mode Cepat."
+    };
+  }
+
   let rawCandidates = Array.isArray(preFetchedCandidates) ? preFetchedCandidates : [];
 
   if (rawCandidates.length === 0) {
@@ -149,13 +198,23 @@ async function executeTokopediaCompare(query, source, currentPrice, cacheKey, pr
       rawCandidates = await searchTokopedia(query);
       await recordCircuitOutcome("tokopedia", true);
     } catch (err) {
-      await recordCircuitOutcome("tokopedia", false);
       const reason = err?.message || "Gagal mengambil data Tokopedia";
+      await recordCircuitOutcome("tokopedia", false, reason);
+      if (/HTTP\s*(403|429)/i.test(reason)) {
+        return {
+          ok: false,
+          hardBackoff: true,
+          retryAfterMinutes: 45,
+          error: `Mode Aman Aktif (${reason}). Gunakan tombol Mode Cepat di atas.`
+        };
+      }
       return {
         ok: false,
         error: `Tokopedia gagal: ${reason}`
       };
     }
+  } else {
+    await recordCircuitOutcome("tokopedia", true);
   }
 
   if (rawCandidates.length === 0) {
@@ -179,6 +238,11 @@ async function executeTokopediaCompare(query, source, currentPrice, cacheKey, pr
     };
   }
 
+  const enrichedResults = results.map((item) => ({
+    ...item,
+    hiddenRisks: evaluateHiddenRisks(item)
+  }));
+
   const data = {
     query,
     source: source || "tokopedia",
@@ -186,10 +250,10 @@ async function executeTokopediaCompare(query, source, currentPrice, cacheKey, pr
     cached: false,
     partial: false,
     failed_sources: [],
-    results,
+    results: enrichedResults,
     meta: {
       total_candidates: rawCandidates.length,
-      after_match: results.length,
+      after_match: enrichedResults.length,
       elapsed_ms: Date.now() - started,
       filter_stats
     }
@@ -204,7 +268,7 @@ async function executeTokopediaCompare(query, source, currentPrice, cacheKey, pr
   };
 }
 
-async function handleComparePrices({ query, source, currentPrice, preFetchedCandidates }, bypassSessionCache = false) {
+async function handleComparePrices({ query, source, currentPrice, preFetchedCandidates, pageError }, bypassSessionCache = false) {
   const cleanQuery = String(query || "").trim();
   if (cleanQuery.length < 2) {
     return {
@@ -229,7 +293,7 @@ async function handleComparePrices({ query, source, currentPrice, preFetchedCand
     return await inFlightRequests.get(cacheKey);
   }
 
-  const promise = executeTokopediaCompare(cleanQuery, source, currentPrice, cacheKey, preFetchedCandidates)
+  const promise = executeTokopediaCompare(cleanQuery, source, currentPrice, cacheKey, preFetchedCandidates, pageError)
     .finally(() => {
       inFlightRequests.delete(cacheKey);
     });
@@ -372,15 +436,27 @@ async function removeWatchlistItem(id) {
 }
 
 async function runWatchlistCheck() {
+  const backoff = await getHardBackoffStatus("tokopedia");
+  if (backoff.active) return;
+
   const list = await getWatchlist();
   if (list.length === 0) return;
 
+  // Active-Only Watchlist: rotate max 5 items per cycle ordered by oldest lastCheckedAt
+  const batch = [...list]
+    .sort((a, b) => (a.lastCheckedAt || 0) - (b.lastCheckedAt || 0))
+    .slice(0, MAX_WATCHLIST_BATCH);
+
   const notifUrlStore = await chrome.storage.local.get(NOTIFICATION_URLS_KEY);
   const notifUrls = notifUrlStore[NOTIFICATION_URLS_KEY] || {};
-  let updated = false;
 
-  for (let i = 0; i < list.length; i += 1) {
-    const item = list[i];
+  for (let i = 0; i < batch.length; i += 1) {
+    const currentBackoff = await getHardBackoffStatus("tokopedia");
+    if (currentBackoff.active) break;
+
+    const item = batch[i];
+    item.lastCheckedAt = Date.now();
+
     const res = await handleComparePrices(
       {
         query: item.query,
@@ -389,6 +465,8 @@ async function runWatchlistCheck() {
       },
       true
     );
+
+    if (res.hardBackoff) break;
 
     if (res.ok && Array.isArray(res.data?.results) && res.data.results.length > 0) {
       const cheapest = res.data.results[0];
@@ -400,7 +478,6 @@ async function runWatchlistCheck() {
         const notifId = `cekharga_drop_${Date.now()}_${i}`;
         notifUrls[notifId] = cheapest.url;
         item.lastNotifiedPrice = cheapest.price;
-        updated = true;
 
         chrome.notifications.create(notifId, {
           type: "basic",
@@ -412,17 +489,16 @@ async function runWatchlistCheck() {
       }
     }
 
-    if (i < list.length - 1) {
-      await sleep(2000);
+    if (i < batch.length - 1) {
+      const jitterMs = 3500 + Math.floor(Math.random() * 3501); // 3.5s - 7.0s random jitter
+      await sleep(jitterMs);
     }
   }
 
-  if (updated) {
-    await chrome.storage.local.set({
-      [WATCHLIST_KEY]: list,
-      [NOTIFICATION_URLS_KEY]: notifUrls
-    });
-  }
+  await chrome.storage.local.set({
+    [WATCHLIST_KEY]: list,
+    [NOTIFICATION_URLS_KEY]: notifUrls
+  });
 }
 
 async function checkForUpdates(force = false) {
@@ -571,6 +647,15 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 async function handleGetProductIntelligence({ candidate, preFetchedDetail, preFetchedReviews }) {
+  const backoff = await getHardBackoffStatus("tokopedia");
+  if (backoff.active) {
+    return {
+      ok: false,
+      hardBackoff: true,
+      error: "Mode Aman Aktif (jeda sementara untuk melindungi koneksi)."
+    };
+  }
+
   const pid = String(candidate?.product_id || candidate?.id || "").replace(/^tokped_/, "");
   if (!pid && !candidate?.url) {
     return { ok: false, error: "ID/URL produk tidak tersedia." };
@@ -595,16 +680,20 @@ async function handleGetProductIntelligence({ candidate, preFetchedDetail, preFe
     }
 
     const trust = analyzeProductTrust(candidate, detail || {}, reviews || {});
+    const hiddenRisks = evaluateHiddenRisks(candidate, detail || {});
     const data = {
       detail: detail || { variants: [], txStats: {} },
       reviews: reviews || { ratingScore: 0, totalReviews: 0, distribution: {}, negativeReviews: [], positiveReviews: [] },
-      trust
+      trust,
+      hiddenRisks
     };
 
     await setSessionCache(cacheKey, data);
     return { ok: true, fromSessionCache: false, data };
   } catch (err) {
-    return { ok: false, error: err?.message || "Gagal memuat detail varian & ulasan." };
+    const reason = err?.message || "Gagal memuat detail varian & ulasan.";
+    await recordCircuitOutcome("tokopedia", false, reason);
+    return { ok: false, error: reason };
   }
 }
 
