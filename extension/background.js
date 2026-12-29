@@ -229,7 +229,9 @@ async function executeTokopediaCompare(
   pageError = "",
   preAdsFiltered = 0,
   historyPoints = [],
-  sourceImageUrl = ""
+  sourceImageUrl = "",
+  categoryId = "",
+  condition = ""
 ) {
   const started = Date.now();
   const { corrected: effectiveQuery, wasCorrected } = correctBrandTypos(query);
@@ -267,7 +269,7 @@ async function executeTokopediaCompare(
 
   if (rawCandidates.length === 0) {
     try {
-      const searchRes = await searchTokopediaWithMeta(effectiveQuery);
+      const searchRes = await searchTokopediaWithMeta(effectiveQuery, { categoryId, condition });
       rawCandidates = searchRes.items;
       adsFiltered = searchRes.adsFiltered;
       await recordCircuitOutcome("tokopedia", true);
@@ -394,7 +396,7 @@ async function executeTokopediaCompare(
 }
 
 async function handleComparePrices(
-  { query, source, currentPrice, preFetchedCandidates, pageError, adsFiltered, historyPoints, sourceImageUrl },
+  { query, source, currentPrice, preFetchedCandidates, pageError, adsFiltered, historyPoints, sourceImageUrl, categoryId, condition },
   bypassSessionCache = false
 ) {
   const cleanQuery = String(query || "").trim();
@@ -428,7 +430,9 @@ async function handleComparePrices(
     pageError,
     adsFiltered,
     historyPoints,
-    sourceImageUrl
+    sourceImageUrl,
+    categoryId,
+    condition
   ).finally(() => {
     inFlightRequests.delete(cacheKey);
   });

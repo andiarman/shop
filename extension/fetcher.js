@@ -134,8 +134,9 @@ export function mapSearchV5Products(products) {
 
 /**
  * Search Tokopedia via GraphQL SearchProductV5Query (returns { items, adsFiltered }, credentials: omit).
+ * Supports optional { categoryId, condition } with automatic fallback if filtered search yields < 3 items.
  */
-export async function searchTokopediaWithMeta(query) {
+export async function searchTokopediaWithMeta(query, options = {}) {
   const gqlQuery = `
     query SearchProductV5Query($params: String!) {
       searchProductV5(params: $params) {
@@ -174,28 +175,49 @@ export async function searchTokopediaWithMeta(query) {
     }
   `;
 
-  const params = new URLSearchParams({
-    device: "desktop",
-    l_name: "sre",
-    ob: "3",
-    page: "1",
-    q: query,
-    rows: "15",
-    safe_search: "false",
-    source: "search",
-    st: "product",
-    start: "0"
-  }).toString();
+  const runSearch = async (sc, cond) => {
+    const paramObj = {
+      device: "desktop",
+      l_name: "sre",
+      ob: "3",
+      page: "1",
+      q: query,
+      rows: "15",
+      safe_search: "false",
+      source: "search",
+      st: "product",
+      start: "0"
+    };
+    if (sc) paramObj.sc = String(sc);
+    if (cond) paramObj.condition = String(cond);
 
-  const root = await fetchGql("SearchProductV5Query", [
-    {
-      operationName: "SearchProductV5Query",
-      variables: { params },
-      query: gqlQuery
+    const params = new URLSearchParams(paramObj).toString();
+    const root = await fetchGql("SearchProductV5Query", [
+      {
+        operationName: "SearchProductV5Query",
+        variables: { params },
+        query: gqlQuery
+      }
+    ]);
+    const products = root?.data?.searchProductV5?.data?.products;
+    return { root, products };
+  };
+
+  const categoryId = options?.categoryId ? String(options.categoryId).trim() : "";
+  const condition = options?.condition ? String(options.condition).trim() : "";
+
+  let { root, products } = await runSearch(categoryId, condition);
+  let usedCategoryFilter = Boolean(categoryId);
+
+  if ((categoryId || condition) && (!Array.isArray(products) || products.length < 3)) {
+    const fallback = await runSearch("", "");
+    if (Array.isArray(fallback.products) && fallback.products.length > (products?.length || 0)) {
+      root = fallback.root;
+      products = fallback.products;
+      usedCategoryFilter = false;
     }
-  ]);
+  }
 
-  const products = root?.data?.searchProductV5?.data?.products;
   if (!Array.isArray(products)) {
     console.warn("[CekHarga] Raw GQL Response:", root);
     const keys = root ? Object.keys(root).join(",") : "null";
@@ -206,7 +228,8 @@ export async function searchTokopediaWithMeta(query) {
     throw new Error("JSON kosong (0 produk dari Tokopedia)");
   }
 
-  return mapSearchV5Products(products);
+  const mapped = mapSearchV5Products(products);
+  return { ...mapped, usedCategoryFilter };
 }
 
 /**

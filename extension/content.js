@@ -3,6 +3,7 @@
 
 (() => {
   const HOST_ID = "cekharga-id-shadow-host";
+  const INLINE_BAR_HOST_ID = "cekharga-inline-bar-host";
   const LOADING_SLOW_THRESHOLD_MS = 4000;
 
   const RED_FLAG_KEYWORDS = [
@@ -265,11 +266,53 @@
         .trim();
     }
 
+    let productId = "";
+    const deeplinkMeta = document.querySelector(
+      'meta[name="branch:deeplink:$ios_deeplink_path"], meta[name="branch:deeplink:$android_deeplink_path"]'
+    )?.getAttribute("content") || "";
+    const pidMatch = deeplinkMeta.match(/product\/(\d+)/i);
+    if (pidMatch) productId = pidMatch[1];
+
+    let condition = "";
+    let weightGrams = 0;
+    const infoItems = document.querySelectorAll('ul[data-testid="lblPDPInfoProduk"] > li');
+    for (const li of infoItems) {
+      const txt = String(li.textContent || "").trim();
+      if (/kondisi\s*:\s*baru/i.test(txt)) condition = "1";
+      else if (/kondisi\s*:\s*bekas/i.test(txt)) condition = "2";
+      const weightMatch = txt.match(/berat\s*satuan\s*:\s*([\d.,]+)\s*(kg|g|gr|gram)/i);
+      if (weightMatch) {
+        const val = parseFloat(weightMatch[1].replace(",", ".")) || 0;
+        weightGrams = /kg/i.test(weightMatch[2]) ? Math.round(val * 1000) : Math.round(val);
+      }
+    }
+
+    let categoryId = "";
+    try {
+      for (const scriptEl of document.scripts) {
+        const content = scriptEl.textContent || "";
+        if (!content || content.length > 600000) continue;
+        const catMatch =
+          content.match(/"category"\s*:\s*\{\s*"id"\s*:\s*"?(\d+)"?/i) ||
+          content.match(/"categoryID"\s*:\s*"?(\d+)"?/i);
+        if (catMatch && catMatch[1]) {
+          categoryId = catMatch[1];
+          break;
+        }
+      }
+    } catch {
+      // Ignore script scan errors
+    }
+
     return {
       rawTitle,
       cleanedTitle: cleanProductTitle(rawTitle),
       currentPrice,
-      imageUrl
+      imageUrl,
+      productId,
+      categoryId,
+      condition,
+      weightGrams
     };
   }
 
@@ -476,6 +519,132 @@
     }
     const existing = document.getElementById(HOST_ID);
     if (existing) existing.remove();
+    const existingBar = document.getElementById(INLINE_BAR_HOST_ID);
+    if (existingBar) existingBar.remove();
+  }
+
+  function ensureInlineNativeBar() {
+    let host = document.getElementById(INLINE_BAR_HOST_ID);
+    if (host && host.shadowRoot) {
+      return host.shadowRoot;
+    }
+
+    const floatingActions = document.getElementById("pdpFloatingActions");
+    const productContent = document.getElementById("pdp_comp-product_content");
+    const anchorTarget = floatingActions || productContent;
+    if (!anchorTarget || !anchorTarget.parentNode) return null;
+
+    host = document.createElement("div");
+    host.id = INLINE_BAR_HOST_ID;
+    host.style.cssText = "all: initial; display: block; width: 100%; margin-bottom: 10px; container-type: inline-size;";
+
+    if (floatingActions && floatingActions.parentNode) {
+      floatingActions.parentNode.insertBefore(host, floatingActions);
+    } else if (productContent && productContent.parentNode) {
+      productContent.parentNode.insertBefore(host, productContent.nextSibling);
+    }
+
+    const shadow = host.attachShadow({ mode: "open" });
+    shadow.innerHTML = `
+      <style>
+        :host {
+          all: initial;
+          display: block;
+          font-family: 'Open Sauce One', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+          color: #1E2025;
+        }
+        .inline-bar {
+          container-type: inline-size;
+          background: #FFFFFF;
+          border: 1px solid #E6E9F0;
+          border-left: 4px solid #00AA5B;
+          border-radius: 10px;
+          padding: 10px 12px;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+        }
+        .inline-left {
+          display: flex;
+          flex-direction: column;
+          gap: 2px;
+          min-width: 0;
+          flex: 1;
+        }
+        .inline-status {
+          font-size: 13px;
+          font-weight: 700;
+          color: #1E2025;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .inline-status.tone-save { color: #00AA5B; }
+        .inline-status.tone-warn { color: #F94D63; }
+        .inline-sub {
+          font-size: 11px;
+          color: #656C7B;
+        }
+        .inline-btn {
+          background: #E5FFF3;
+          color: #00AA5B;
+          border: 1px solid #00AA5B;
+          border-radius: 8px;
+          padding: 6px 10px;
+          font-size: 11px;
+          font-weight: 700;
+          cursor: pointer;
+          white-space: nowrap;
+          flex-shrink: 0;
+          font-family: inherit;
+        }
+        .inline-btn:hover {
+          background: #00AA5B;
+          color: #FFFFFF;
+        }
+        @container (max-width: 260px) {
+          .inline-bar { flex-direction: column; align-items: stretch; }
+          .inline-btn { text-align: center; }
+        }
+      </style>
+      <div class="inline-bar" id="inline-bar">
+        <div class="inline-left">
+          <div class="inline-status" id="inline-status">Mengecek harga pembanding...</div>
+          <div class="inline-sub" id="inline-sub">CekHarga ID • Tokopedia</div>
+        </div>
+        <button class="inline-btn" id="inline-open-btn" type="button">Buka Detail</button>
+      </div>
+    `;
+
+    shadow.getElementById("inline-open-btn").addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      chrome.runtime.sendMessage({ type: "OPEN_SIDE_PANEL" }, (res) => {
+        if (chrome.runtime.lastError || !res?.ok) {
+          const widgetHost = document.getElementById(HOST_ID);
+          const card = widgetHost?.shadowRoot?.getElementById("card");
+          if (card) card.classList.remove("collapsed");
+        }
+      });
+    });
+
+    return shadow;
+  }
+
+  function updateInlineNativeBar(statusText, subText, tone = "neutral") {
+    const barShadow = ensureInlineNativeBar();
+    if (!barShadow) return;
+    const statusEl = barShadow.getElementById("inline-status");
+    const subEl = barShadow.getElementById("inline-sub");
+    if (statusEl) {
+      statusEl.textContent = statusText;
+      statusEl.className = `inline-status${tone === "save" ? " tone-save" : (tone === "warn" ? " tone-warn" : "")}`;
+    }
+    if (subEl) {
+      subEl.textContent = subText;
+    }
   }
 
   function ensureShadowWidget() {
@@ -734,6 +903,11 @@
           font-weight: 700;
           padding: 2px 6px;
           border-radius: 5px;
+        }
+        @supports (anchor-name: --risk-anchor) {
+          .risk-chips [title] {
+            anchor-name: --risk-anchor;
+          }
         }
         .results-list { display: flex; flex-direction: column; gap: 8px; }
         .result-card {
@@ -1307,7 +1481,7 @@
     }
   }
 
-  async function fetchTokopediaFromPageContext(query) {
+  async function fetchTokopediaFromPageContext(query, options = {}) {
     const gqlQuery = `
       query SearchProductV5Query($params: String!) {
         searchProductV5(params: $params) {
@@ -1324,24 +1498,40 @@
         }
       }
     `;
-    const params = new URLSearchParams({
-      device: "desktop",
-      l_name: "sre",
-      ob: "3",
-      page: "1",
-      q: query,
-      rows: "15",
-      safe_search: "false",
-      source: "search",
-      st: "product",
-      start: "0"
-    }).toString();
+    const runSearch = async (sc, cond) => {
+      const paramObj = {
+        device: "desktop",
+        l_name: "sre",
+        ob: "3",
+        page: "1",
+        q: query,
+        rows: "15",
+        safe_search: "false",
+        source: "search",
+        st: "product",
+        start: "0"
+      };
+      if (sc) paramObj.sc = String(sc);
+      if (cond) paramObj.condition = String(cond);
+      const params = new URLSearchParams(paramObj).toString();
+      return await fetchGqlFromPage("SearchProductV5Query", [
+        { operationName: "SearchProductV5Query", variables: { params }, query: gqlQuery }
+      ]);
+    };
 
-    const root = await fetchGqlFromPage("SearchProductV5Query", [
-      { operationName: "SearchProductV5Query", variables: { params }, query: gqlQuery }
-    ]);
+    const catId = options?.categoryId ? String(options.categoryId).trim() : "";
+    const cond = options?.condition ? String(options.condition).trim() : "";
+    let root = await runSearch(catId, cond);
+    let products = root?.data?.searchProductV5?.data?.products;
 
-    const products = root?.data?.searchProductV5?.data?.products;
+    if ((catId || cond) && (!Array.isArray(products) || products.length < 3)) {
+      const fallbackRoot = await runSearch("", "");
+      const fallbackProducts = fallbackRoot?.data?.searchProductV5?.data?.products;
+      if (Array.isArray(fallbackProducts) && fallbackProducts.length > (products?.length || 0)) {
+        root = fallbackRoot;
+        products = fallbackProducts;
+      }
+    }
     if (!Array.isArray(products) || products.length === 0) {
       console.warn("[CekHarga] Raw GQL Response:", root);
       const htmlFallback = await fetchTokopediaSearchHtmlFallback(query);
@@ -1623,8 +1813,13 @@
       if (msgEl) msgEl.textContent = "Mengambil data dari Tokopedia...";
     }, LOADING_SLOW_THRESHOLD_MS);
 
+    updateInlineNativeBar("Mengecek harga pembanding...", "CekHarga ID • Tokopedia", "neutral");
+
     const { candidates: preFetchedCandidates, error: pageError, adsFiltered } =
-      await fetchTokopediaFromPageContext(currentWidgetState.cleanedTitle);
+      await fetchTokopediaFromPageContext(currentWidgetState.cleanedTitle, {
+        categoryId: currentWidgetState.categoryId || "",
+        condition: currentWidgetState.condition || ""
+      });
 
     chrome.runtime.sendMessage(
       {
@@ -1637,7 +1832,9 @@
           pageError,
           adsFiltered,
           historyPoints: currentHistoryPoints,
-          sourceImageUrl: currentWidgetState.imageUrl || ""
+          sourceImageUrl: currentWidgetState.imageUrl || "",
+          categoryId: currentWidgetState.categoryId || "",
+          condition: currentWidgetState.condition || ""
         }
       },
       (res) => {
@@ -1658,6 +1855,7 @@
 
         if (!res.ok) {
           container.innerHTML = `<div class="status-box status-err">${escapeHtml(res.error)}</div>`;
+          updateInlineNativeBar("Pembanding tidak ditemukan", "Klik Buka Detail untuk Mode Cepat", "neutral");
           return;
         }
 
@@ -1668,6 +1866,30 @@
             currentWidgetState.currentPrice > 0 ? formatRupiah(currentWidgetState.currentPrice) : "Tidak terdeteksi"
           }`;
           metaEl.innerHTML = `${escapeHtml(baseMeta)} <span class="anomaly-badge anom-${escapeHtml(anomaly.status)}">${escapeHtml(anomaly.label)}</span>`;
+        }
+
+        const resList = Array.isArray(res.data?.results) ? res.data.results : [];
+        const cheapest = resList[0];
+        const anchorP = currentWidgetState.currentPrice || res.data?.anchor_price || 0;
+        if (cheapest && anchorP > 0 && cheapest.price < anchorP) {
+          const save = anchorP - cheapest.price;
+          updateInlineNativeBar(
+            `Hemat ${formatRupiah(save)} di toko lain`,
+            `${resList.length} pembanding ditemukan • Termurah ${formatRupiah(cheapest.price)}`,
+            "save"
+          );
+        } else if (anomaly?.status === "high") {
+          updateInlineNativeBar(
+            "Promo Semu / Harga di atas pasar",
+            `${resList.length} pembanding ditemukan • Cek Side Panel`,
+            "warn"
+          );
+        } else if (cheapest) {
+          updateInlineNativeBar(
+            "Harga halaman ini kompetitif (Termurah)",
+            `${resList.length} pembanding ditemukan • Mulai ${formatRupiah(cheapest.price)}`,
+            "save"
+          );
         }
 
         lastApiResponse = res.data;
@@ -2040,8 +2262,14 @@
       cleanedTitle: info.cleanedTitle,
       currentPrice: info.currentPrice,
       imageUrl: info.imageUrl || "",
+      productId: info.productId || "",
+      categoryId: info.categoryId || "",
+      condition: info.condition || "",
+      weightGrams: info.weightGrams || 0,
       url
     };
+
+    ensureInlineNativeBar();
 
     const shadow = ensureShadowWidget();
     shadow.getElementById("query-input").value = info.cleanedTitle || "";
