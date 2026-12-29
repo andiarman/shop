@@ -32,7 +32,8 @@ async function fetchGql(operationName, bodyPayload) {
       headers: {
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "x-source": "tokopedia-lite"
+        "x-source": "tokopedia-lite",
+        "x-device": "desktop"
       },
       body: JSON.stringify(bodyPayload),
       signal: controller.signal
@@ -41,7 +42,13 @@ async function fetchGql(operationName, bodyPayload) {
       throw new Error(`HTTP ${response.status}`);
     }
     const json = await response.json();
-    return Array.isArray(json) ? json[0] : json;
+    const root = Array.isArray(json) ? json[0] : json;
+    if (Array.isArray(root?.errors) && root.errors.length > 0) {
+      console.warn("[CekHarga] Raw GQL Errors:", json);
+      const errMsg = root.errors.map((e) => e.message || JSON.stringify(e)).join("; ");
+      throw new Error(`GraphQL Error: ${errMsg}`);
+    }
+    return root;
   } catch (err) {
     if (err && err.name === "AbortError") {
       throw new Error("Timeout (8s)");
@@ -145,9 +152,6 @@ export async function searchTokopedia(query) {
               title
               type
             }
-            freeShipping {
-              isFreeShipping
-            }
           }
         }
       }
@@ -177,9 +181,12 @@ export async function searchTokopedia(query) {
 
   const products = root?.data?.searchProductV5?.data?.products;
   if (!Array.isArray(products)) {
-    throw new Error("JSON kosong (struktur searchProductV5 tidak ditemukan)");
+    console.warn("[CekHarga] Raw GQL Response:", root);
+    const keys = root ? Object.keys(root).join(",") : "null";
+    throw new Error(`GQL response tidak berisi products (keys: ${keys})`);
   }
   if (products.length === 0) {
+    console.warn("[CekHarga] Raw GQL Response (0 products):", root);
     throw new Error("JSON kosong (0 produk dari Tokopedia)");
   }
 

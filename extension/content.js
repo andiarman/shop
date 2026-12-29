@@ -907,7 +907,8 @@
         headers: {
           "Content-Type": "application/json",
           "Accept": "application/json",
-          "x-source": "tokopedia-lite"
+          "x-source": "tokopedia-lite",
+          "x-device": "desktop"
         },
         body: JSON.stringify(payload),
         signal: controller.signal
@@ -916,11 +917,83 @@
         return { _httpError: `HTTP ${res.status}` };
       }
       const json = await res.json();
-      return Array.isArray(json) ? json[0] : json;
+      const root = Array.isArray(json) ? json[0] : json;
+      if (Array.isArray(root?.errors) && root.errors.length > 0) {
+        console.warn("[CekHarga] Raw GQL Errors:", json);
+        const msg = root.errors.map((e) => e.message || JSON.stringify(e)).join("; ");
+        return { _httpError: `GraphQL Error: ${msg}` };
+      }
+      return root;
     } catch (err) {
       if (err && err.name === "AbortError") {
         return { _httpError: "Timeout (8s)" };
       }
+      return null;
+    } finally {
+      clearTimeout(timerId);
+    }
+  }
+
+  async function fetchTokopediaSearchHtmlFallback(query) {
+    const searchUrl = `https://www.tokopedia.com/search?st=product&q=${encodeURIComponent(query)}&ob=3`;
+    const controller = new AbortController();
+    const timerId = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(searchUrl, {
+        method: "GET",
+        credentials: "omit",
+        signal: controller.signal
+      });
+      if (!res.ok) return null;
+      const html = await res.text();
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      const cards = doc.querySelectorAll('[data-testid="divProductWrapper"], a[data-testid="lnkProductContainer"]');
+      const items = [];
+      for (const card of Array.from(cards).slice(0, 15)) {
+        const linkEl = card.tagName === "A" ? card : card.querySelector("a");
+        const href = linkEl?.getAttribute("href") || "";
+        const fullUrl = href.startsWith("http") ? href : (href.startsWith("/") ? `https://www.tokopedia.com${href}` : "");
+        const title = card.querySelector('[data-testid="spnSRPProdName"]')?.textContent?.trim() || "";
+        const priceText = card.querySelector('[data-testid="spnSRPProdPrice"]')?.textContent?.trim() || "";
+        const shopLoc = card.querySelector('[data-testid="spnSRPProdTabShopLoc"]')?.textContent?.trim() || "";
+        const price = parseIdrPrice(priceText);
+        if (title && price > 0 && fullUrl) {
+          items.push({
+            id: `tokped_html_${items.length}_${price}`,
+            product_id: "",
+            marketplace: "tokopedia",
+            title,
+            price,
+            original_price: price,
+            discount_percent: 0,
+            rating: 0,
+            review_count: 0,
+            sold_text: "",
+            sold_count: 0,
+            is_plus: false,
+            is_free_shipping: false,
+            isPreOrder: /\b(po|pre[\s-]*order)\b/i.test(title),
+            preorderDuration: "",
+            hasVoucher: false,
+            hasWholesaleLabel: false,
+            wholesale: [],
+            stock: null,
+            weightGrams: 0,
+            shopLastOnline: "",
+            shopProcessingTime: "",
+            shop_name: "Tokopedia Seller",
+            shop_location: shopLoc,
+            shop_tier: 0,
+            shop_tier_label: "Regular",
+            is_official: false,
+            is_pm_pro: false,
+            url: fullUrl,
+            image_url: ""
+          });
+        }
+      }
+      return items.length > 0 ? items : null;
+    } catch {
       return null;
     } finally {
       clearTimeout(timerId);
@@ -937,7 +1010,6 @@
               price { text number original discountPercentage }
               shop { name city tier }
               labelGroups { position title type }
-              freeShipping { isFreeShipping }
             }
           }
         }
@@ -960,13 +1032,14 @@
       { operationName: "SearchProductV5Query", variables: { params }, query: gqlQuery }
     ]);
 
-    if (root?._httpError) {
-      return { candidates: null, error: root._httpError };
-    }
-
     const products = root?.data?.searchProductV5?.data?.products;
     if (!Array.isArray(products) || products.length === 0) {
-      return { candidates: null, error: "" };
+      console.warn("[CekHarga] Raw GQL Response:", root);
+      const htmlFallback = await fetchTokopediaSearchHtmlFallback(query);
+      if (htmlFallback && htmlFallback.length > 0) {
+        return { candidates: htmlFallback, error: "" };
+      }
+      return { candidates: null, error: root?._httpError || "" };
     }
 
     const candidates = products.slice(0, 15).map((p) => {

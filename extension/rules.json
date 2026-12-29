@@ -7,7 +7,8 @@
       "requestHeaders": [
         { "header": "Origin", "operation": "set", "value": "https://www.tokopedia.com" },
         { "header": "Referer", "operation": "set", "value": "https://www.tokopedia.com/" },
-        { "header": "x-source", "operation": "set", "value": "tokopedia-lite" }
+        { "header": "x-source", "operation": "set", "value": "tokopedia-lite" },
+        { "header": "x-device", "operation": "set", "value": "desktop" }
       ]
     },
     "condition": {
