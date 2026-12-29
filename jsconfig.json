@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "checkJs": true,
+    "allowJs": true,
+    "noEmit": true,
+    "strict": false,
+    "lib": ["ES2022", "DOM", "WebWorker"]
+  },
+  "include": [
+    "extension/matcher.js",
+    "extension/visual_hash.js",
+    "extension/db.js"
+  ]
+}

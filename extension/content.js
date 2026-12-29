@@ -247,6 +247,16 @@
       }
     }
 
+    let imageUrl = "";
+    const ogImg = document.querySelector('meta[property="og:image"]')?.getAttribute("content");
+    if (ogImg && ogImg.startsWith("http")) {
+      imageUrl = ogImg;
+    } else {
+      const mainImg = document.querySelector('[data-testid="PDPMainImage"] img, [data-testid="imgPDPDetailProduct"] img');
+      const src = mainImg?.getAttribute("src") || "";
+      if (src.startsWith("http")) imageUrl = src;
+    }
+
     if (!rawTitle) {
       rawTitle = document.title
         .replace(/\|\s*Tokopedia.*$/i, "")
@@ -257,12 +267,188 @@
     return {
       rawTitle,
       cleanedTitle: cleanProductTitle(rawTitle),
-      currentPrice
+      currentPrice,
+      imageUrl
     };
   }
 
   function formatRupiah(amount) {
     return "Rp" + (Number(amount) || 0).toLocaleString("id-ID");
+  }
+
+  function drawRoundedRect(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  function wrapCanvasText(ctx, text, maxWidth, maxLines = 2) {
+    const words = String(text || "").split(/\s+/).filter(Boolean);
+    const lines = [];
+    let current = "";
+    for (const w of words) {
+      const candidate = current ? `${current} ${w}` : w;
+      if (ctx.measureText(candidate).width <= maxWidth) {
+        current = candidate;
+      } else {
+        if (current) lines.push(current);
+        current = w;
+        if (lines.length >= maxLines) break;
+      }
+    }
+    if (current && lines.length < maxLines) lines.push(current);
+    if (lines.length === maxLines && words.length > 0) {
+      const last = lines[maxLines - 1];
+      if (ctx.measureText(last).width > maxWidth - 12) {
+        lines[maxLines - 1] = last.slice(0, Math.max(0, last.length - 3)) + "...";
+      }
+    }
+    return lines;
+  }
+
+  async function generateShareCardPngBlob({ title, currentPrice, results }) {
+    const width = 720;
+    const height = 420;
+    const useOffscreen = typeof OffscreenCanvas !== "undefined";
+    const canvas = useOffscreen
+      ? new OffscreenCanvas(width, height)
+      : Object.assign(document.createElement("canvas"), { width, height });
+    const ctx = canvas.getContext("2d");
+
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, width, height);
+
+    const grad = ctx.createLinearGradient(0, 0, width, 0);
+    grad.addColorStop(0, "#047857");
+    grad.addColorStop(1, "#065f46");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, width, 60);
+
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 20px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+    ctx.fillText("CekHarga ID", 24, 34);
+    ctx.font = "12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+    ctx.fillStyle = "#d1fae5";
+    ctx.fillText("Ringkasan Pembanding Harga Tokopedia", 24, 50);
+
+    const nowStr = new Date().toLocaleString("id-ID", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit"
+    });
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#ecfdf5";
+    ctx.font = "12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+    ctx.fillText(nowStr, width - 24, 38);
+    ctx.textAlign = "left";
+
+    ctx.fillStyle = "#111827";
+    ctx.font = "bold 16px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+    const titleLines = wrapCanvasText(ctx, title || "Produk Tokopedia", width - 48, 2);
+    titleLines.forEach((line, idx) => {
+      ctx.fillText(line, 24, 88 + idx * 21);
+    });
+
+    const priceY = 88 + titleLines.length * 21 + 6;
+    ctx.fillStyle = "#047857";
+    ctx.font = "600 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+    ctx.fillText(
+      `Harga halaman aktif: ${currentPrice > 0 ? formatRupiah(currentPrice) : "Tidak terdeteksi"}`,
+      24,
+      priceY
+    );
+
+    const listStartY = 148;
+    const rowHeight = 72;
+    const rowGap = 10;
+
+    (results || []).slice(0, 3).forEach((item, idx) => {
+      const y = listStartY + idx * (rowHeight + rowGap);
+      drawRoundedRect(ctx, 24, y, width - 48, rowHeight, 10);
+      ctx.fillStyle = idx === 0 ? "#ecfdf5" : "#f8fafc";
+      ctx.fill();
+      ctx.strokeStyle = idx === 0 ? "#6ee7b7" : "#e5e7eb";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.fillStyle = idx === 0 ? "#047857" : "#374151";
+      ctx.font = "bold 14px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+      ctx.fillText(`#${idx + 1}`, 38, y + 26);
+
+      const tier = item.shop_tier_label || "Toko";
+      const shopLine = `[${tier}] ${item.shop_name || "Tokopedia"}${item.shop_location ? ` • ${item.shop_location}` : ""}`;
+      ctx.fillStyle = "#111827";
+      ctx.font = "600 14px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+      const maxShopText = shopLine.length > 42 ? `${shopLine.slice(0, 41)}...` : shopLine;
+      ctx.fillText(maxShopText, 68, y + 26);
+
+      const ship = item._shippingInfo || estimateShippingCost(
+        item.shop_location,
+        userLocation,
+        item.weightGrams,
+        item.is_free_shipping
+      );
+      ctx.fillStyle = "#4b5563";
+      ctx.font = "12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+      ctx.fillText(ship.label || "", 68, y + 49);
+
+      ctx.textAlign = "right";
+      ctx.fillStyle = "#047857";
+      ctx.font = "bold 18px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+      ctx.fillText(formatRupiah(item.price), width - 38, y + 28);
+
+      if (currentPrice > 0 && item.price < currentPrice) {
+        const save = currentPrice - item.price;
+        const pct = Math.round((save / currentPrice) * 100);
+        ctx.fillStyle = "#065f46";
+        ctx.font = "bold 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+        ctx.fillText(`Hemat ${formatRupiah(save)} (-${pct}%)`, width - 38, y + 49);
+      } else {
+        ctx.fillStyle = "#6b7280";
+        ctx.font = "12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+        ctx.fillText(item.match_reason || "Terverifikasi", width - 38, y + 49);
+      }
+      ctx.textAlign = "left";
+    });
+
+    ctx.fillStyle = "#6b7280";
+    ctx.font = "11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+    ctx.fillText("CekHarga ID • 100% Lokal di Browser (Zero-AI)", 24, height - 14);
+
+    if (useOffscreen && typeof canvas.convertToBlob === "function") {
+      return await canvas.convertToBlob({ type: "image/png" });
+    }
+    return await new Promise((resolve, reject) => {
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Canvas toBlob gagal"))), "image/png");
+    });
+  }
+
+  async function copyOrDownloadPngBlob(blob) {
+    if (navigator.clipboard && typeof ClipboardItem !== "undefined" && navigator.clipboard.write) {
+      try {
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+        return "clipboard";
+      } catch {
+        // Fallback to download below
+      }
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `cekharga-kartu-${Date.now()}.png`;
+    a.click();
+    URL.revokeObjectURL(url);
+    return "download";
   }
 
   function escapeHtml(str) {
@@ -691,7 +877,8 @@
           </div>
           <div class="header-actions">
             <button class="icon-btn" id="sidepanel-btn" title="Buka di Brave Side Panel">Side Panel</button>
-            <button class="icon-btn" id="copy-btn" title="Salin ringkasan 3 harga termurah">Salin</button>
+            <button class="icon-btn" id="copy-btn" title="Salin ringkasan teks 3 harga termurah">Salin</button>
+            <button class="icon-btn" id="copy-card-btn" title="Salin kartu gambar PNG untuk WhatsApp/Telegram">Salin Kartu</button>
             <button class="icon-btn" id="watch-toggle-btn" title="Pantau turun harga">Pantau</button>
             <button class="icon-btn" id="refresh-btn" title="Muat ulang perbandingan">Refresh</button>
             <button class="icon-btn" id="toggle-btn" title="Perkecil/Perbesar (Alt+C)">_</button>
@@ -750,6 +937,7 @@
     const toggleBtn = shadow.getElementById("toggle-btn");
     const refreshBtn = shadow.getElementById("refresh-btn");
     const copyBtn = shadow.getElementById("copy-btn");
+    const copyCardBtn = shadow.getElementById("copy-card-btn");
     const watchToggleBtn = shadow.getElementById("watch-toggle-btn");
     const watchForm = shadow.getElementById("watch-form");
     const watchTargetInput = shadow.getElementById("watch-target-input");
@@ -838,6 +1026,33 @@
       }, 1800);
     });
 
+    copyCardBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (!currentDisplayedResults || currentDisplayedResults.length === 0) {
+        copyCardBtn.textContent = "Kosong";
+        setTimeout(() => {
+          copyCardBtn.textContent = "Salin Kartu";
+        }, 1500);
+        return;
+      }
+
+      copyCardBtn.textContent = "Membuat...";
+      try {
+        const blob = await generateShareCardPngBlob({
+          title: currentWidgetState.cleanedTitle,
+          currentPrice: currentWidgetState.currentPrice,
+          results: currentDisplayedResults.slice(0, 3)
+        });
+        const outcome = await copyOrDownloadPngBlob(blob);
+        copyCardBtn.textContent = outcome === "clipboard" ? "PNG Tersalin!" : "PNG Diunduh!";
+      } catch {
+        copyCardBtn.textContent = "Gagal";
+      }
+      setTimeout(() => {
+        copyCardBtn.textContent = "Salin Kartu";
+      }, 2000);
+    });
+
     const triggerManualSearch = () => {
       const edited = queryInput.value.trim();
       if (edited) {
@@ -867,8 +1082,12 @@
     });
 
     const rerenderIfReady = () => {
-      if (lastApiResponse) {
-        renderApiResults(shadow.getElementById("live-container"), lastApiResponse, lastFromSessionCache);
+      if (!lastApiResponse) return;
+      const run = () => renderApiResults(shadow.getElementById("live-container"), lastApiResponse, lastFromSessionCache);
+      if (typeof document.startViewTransition === "function") {
+        document.startViewTransition(run);
+      } else {
+        run();
       }
     };
 
@@ -1406,7 +1625,8 @@
           preFetchedCandidates,
           pageError,
           adsFiltered,
-          historyPoints: currentHistoryPoints
+          historyPoints: currentHistoryPoints,
+          sourceImageUrl: currentWidgetState.imageUrl || ""
         }
       },
       (res) => {
@@ -1793,6 +2013,7 @@
       marketplace,
       cleanedTitle: info.cleanedTitle,
       currentPrice: info.currentPrice,
+      imageUrl: info.imageUrl || "",
       url
     };
 

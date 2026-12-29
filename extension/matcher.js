@@ -1,3 +1,4 @@
+// @ts-check
 // CekHarga ID — Pure JS 4-Layer Zero-AI Deterministic Matcher (extension/matcher.js)
 
 const ANCHOR_MIN_RATIO = 0.40;
@@ -254,11 +255,12 @@ export function matchProductsWithTelemetry(sourceTitle, candidates, currentPrice
     dropped_spec: 0,
     dropped_bundle: 0,
     dropped_fuzzy: 0,
+    visual_matched: 0,
     passed: 0
   };
 
   if (!Array.isArray(candidates) || candidates.length === 0) {
-    return { results: [], anchorPrice: Math.max(0, currentPrice || 0), filter_stats: stats };
+    return { results: [], anchorPrice: Math.max(0, currentPrice || 0), filter_stats: stats, grayZoneCandidates: [] };
   }
 
   const anchorPrice = resolveAnchorPrice(candidates, currentPrice);
@@ -277,6 +279,7 @@ export function matchProductsWithTelemetry(sourceTitle, candidates, currentPrice
   const srcVariants = extractVariantSuffixes(normalizedSourceTitle);
 
   const matched = [];
+  const grayZoneCandidates = [];
 
   for (const cand of anchorFiltered) {
     if (hasTrapMismatch(sourceTitle, cand.title)) {
@@ -332,6 +335,13 @@ export function matchProductsWithTelemetry(sourceTitle, candidates, currentPrice
       });
     } else {
       stats.dropped_fuzzy += 1;
+      if (textScore >= 0.45 && textScore <= 0.64 && cand.image_url && grayZoneCandidates.length < 5) {
+        grayZoneCandidates.push({
+          ...cand,
+          _textScore: textScore,
+          _totalScore: totalScore
+        });
+      }
     }
   }
 
@@ -339,7 +349,7 @@ export function matchProductsWithTelemetry(sourceTitle, candidates, currentPrice
   stats.passed = matched.length;
   console.log("[CekHarga ID] filter_stats:", stats, { query: sourceTitle, anchorPrice });
 
-  return { results: matched, anchorPrice, filter_stats: stats };
+  return { results: matched, anchorPrice, filter_stats: stats, grayZoneCandidates };
 }
 
 const BRAND_TYPO_MAP = {

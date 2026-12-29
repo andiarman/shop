@@ -1,3 +1,4 @@
+// @ts-check
 // CekHarga ID — Pure JS IndexedDB Wrapper (extension/db.js)
 // Database: cekharga_db_v1, Store: price_history (keyPath: normalizedUrl, max 5000 products)
 

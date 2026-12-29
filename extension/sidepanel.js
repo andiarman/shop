@@ -14,12 +14,95 @@ const ISLAND_MAP = [
 ];
 
 let currentData = null;
+let lastRenderedList = [];
 let userLocation = "";
 let currentSort = "cheapest";
 const filters = { official: false, pmPro: false, plus: false, freeShipping: false, highRating: false };
 
 function formatRupiah(amount) {
   return "Rp" + (Number(amount) || 0).toLocaleString("id-ID");
+}
+
+async function generateSidePanelCardPng(title, currentPrice, top3) {
+  const width = 720;
+  const height = 420;
+  const useOffscreen = typeof OffscreenCanvas !== "undefined";
+  const canvas = useOffscreen
+    ? new OffscreenCanvas(width, height)
+    : Object.assign(document.createElement("canvas"), { width, height });
+  const ctx = canvas.getContext("2d");
+
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, width, height);
+
+  const grad = ctx.createLinearGradient(0, 0, width, 0);
+  grad.addColorStop(0, "#047857");
+  grad.addColorStop(1, "#065f46");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, width, 60);
+
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 20px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  ctx.fillText("CekHarga ID", 24, 34);
+  ctx.font = "12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  ctx.fillStyle = "#d1fae5";
+  ctx.fillText("Ringkasan Pembanding Harga Tokopedia", 24, 50);
+
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#ecfdf5";
+  ctx.fillText(new Date().toLocaleString("id-ID"), width - 24, 38);
+  ctx.textAlign = "left";
+
+  ctx.fillStyle = "#111827";
+  ctx.font = "bold 16px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  const shortTitle = String(title || "Produk").slice(0, 72);
+  ctx.fillText(shortTitle, 24, 92);
+
+  ctx.fillStyle = "#047857";
+  ctx.font = "600 13px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  ctx.fillText(`Anchor Harga: ${currentPrice > 0 ? formatRupiah(currentPrice) : "-"}`, 24, 118);
+
+  top3.forEach((item, idx) => {
+    const y = 148 + idx * 82;
+    ctx.fillStyle = idx === 0 ? "#ecfdf5" : "#f8fafc";
+    ctx.fillRect(24, y, width - 48, 72);
+    ctx.strokeStyle = idx === 0 ? "#6ee7b7" : "#e5e7eb";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(24, y, width - 48, 72);
+
+    ctx.fillStyle = "#111827";
+    ctx.font = "600 14px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+    const line = `#${idx + 1} [${item.shop_tier_label || "Toko"}] ${item.shop_name || ""}${item.shop_location ? ` • ${item.shop_location}` : ""}`;
+    ctx.fillText(line.slice(0, 44), 38, y + 26);
+
+    ctx.fillStyle = "#4b5563";
+    ctx.font = "12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+    ctx.fillText(item._ship?.label || "", 38, y + 49);
+
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#047857";
+    ctx.font = "bold 18px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+    ctx.fillText(formatRupiah(item.price), width - 38, y + 28);
+    if (currentPrice > 0 && item.price < currentPrice) {
+      const save = currentPrice - item.price;
+      const pct = Math.round((save / currentPrice) * 100);
+      ctx.fillStyle = "#065f46";
+      ctx.font = "bold 12px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+      ctx.fillText(`Hemat ${formatRupiah(save)} (-${pct}%)`, width - 38, y + 49);
+    }
+    ctx.textAlign = "left";
+  });
+
+  ctx.fillStyle = "#6b7280";
+  ctx.font = "11px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+  ctx.fillText("CekHarga ID • 100% Lokal di Browser (Zero-AI)", 24, height - 14);
+
+  if (useOffscreen && typeof canvas.convertToBlob === "function") {
+    return await canvas.convertToBlob({ type: "image/png" });
+  }
+  return await new Promise((resolve, reject) => {
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("toBlob failed"))), "image/png");
+  });
 }
 
 function escapeHtml(str) {
@@ -147,9 +230,12 @@ function render() {
   }
 
   if (list.length === 0) {
+    lastRenderedList = [];
     resultsEl.innerHTML = `<div class="empty-state">Tidak ada produk yang cocok dengan filter aktif.</div>`;
     return;
   }
+
+  lastRenderedList = list;
 
   const cards = list.slice(0, 12).map((item, idx) => {
     let tierClass = "tier-reg";
@@ -235,14 +321,62 @@ async function loadState() {
 document.addEventListener("DOMContentLoaded", () => {
   loadState();
 
+  function renderWithTransition() {
+    if (typeof document.startViewTransition === "function") {
+      document.startViewTransition(() => render());
+    } else {
+      render();
+    }
+  }
+
   document.getElementById("refresh-panel-btn").addEventListener("click", loadState);
+
+  const spCopyCardBtn = document.getElementById("sp-copy-card-btn");
+  if (spCopyCardBtn) {
+    spCopyCardBtn.addEventListener("click", async () => {
+      if (!currentData || lastRenderedList.length === 0) {
+        spCopyCardBtn.textContent = "Kosong";
+        setTimeout(() => { spCopyCardBtn.textContent = "Salin Kartu"; }, 1500);
+        return;
+      }
+      spCopyCardBtn.textContent = "Membuat...";
+      try {
+        const blob = await generateSidePanelCardPng(
+          currentData.query,
+          currentData.anchor_price,
+          lastRenderedList.slice(0, 3)
+        );
+        let outcome = "download";
+        if (navigator.clipboard && typeof ClipboardItem !== "undefined" && navigator.clipboard.write) {
+          try {
+            await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+            outcome = "clipboard";
+          } catch {
+            // Fallback
+          }
+        }
+        if (outcome === "download") {
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `cekharga-kartu-${Date.now()}.png`;
+          a.click();
+          URL.revokeObjectURL(url);
+        }
+        spCopyCardBtn.textContent = outcome === "clipboard" ? "PNG Tersalin!" : "PNG Diunduh!";
+      } catch {
+        spCopyCardBtn.textContent = "Gagal";
+      }
+      setTimeout(() => { spCopyCardBtn.textContent = "Salin Kartu"; }, 2000);
+    });
+  }
 
   document.querySelectorAll("#sp-filters button[data-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const k = btn.getAttribute("data-filter");
       filters[k] = !filters[k];
       btn.classList.toggle("active", filters[k]);
-      render();
+      renderWithTransition();
     });
   });
 
@@ -250,7 +384,7 @@ document.addEventListener("DOMContentLoaded", () => {
     btn.addEventListener("click", () => {
       currentSort = btn.getAttribute("data-sort");
       document.querySelectorAll("#sp-sorts button[data-sort]").forEach((b) => b.classList.toggle("active", b === btn));
-      render();
+      renderWithTransition();
     });
   });
 

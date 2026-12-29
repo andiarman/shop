@@ -123,7 +123,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   exportBtn.addEventListener("click", () => {
-    chrome.runtime.sendMessage({ type: "EXPORT_ALL_DATA" }, (res) => {
+    chrome.runtime.sendMessage({ type: "EXPORT_ALL_DATA" }, async (res) => {
       if (!res?.ok) return;
       const backup = {
         app: "CekHarga ID",
@@ -136,19 +136,33 @@ document.addEventListener("DOMContentLoaded", async () => {
         priceHistory: Array.isArray(res.priceHistory) ? res.priceHistory : []
       };
 
-      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
+      const jsonStr = JSON.stringify(backup, null, 2);
+      const dateTag = new Date().toISOString().slice(0, 10);
+      let blob;
+      let filename = `cekharga-backup-${dateTag}.json`;
+
+      if (typeof CompressionStream !== "undefined") {
+        const compressedStream = new Blob([jsonStr])
+          .stream()
+          .pipeThrough(new CompressionStream("gzip"));
+        blob = await new Response(compressedStream).blob();
+        filename = `cekharga-backup-${dateTag}.json.gz`;
+      } else {
+        blob = new Blob([jsonStr], { type: "application/json" });
+      }
+
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      const dateTag = new Date().toISOString().slice(0, 10);
       a.href = url;
-      a.download = `cekharga-backup-${dateTag}.json`;
+      a.download = filename;
       a.click();
       URL.revokeObjectURL(url);
 
-      backupStatus.textContent = `Backup diekspor (${backup.watchlist.length} pantauan, ${backup.priceHistory.length} riwayat).`;
+      const kb = Math.max(1, Math.round((blob.size / 1024) * 10) / 10);
+      backupStatus.textContent = `Backup diekspor (${backup.watchlist.length} pantauan, ${backup.priceHistory.length} riwayat, ${kb} KB).`;
       setTimeout(() => {
         backupStatus.textContent = "";
-      }, 3000);
+      }, 3500);
     });
   });
 
@@ -161,7 +175,23 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (!file) return;
 
     try {
-      const text = await file.text();
+      let text = "";
+      const headBytes = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+      const isGzip =
+        file.name.toLowerCase().endsWith(".gz") ||
+        (headBytes.length === 2 && headBytes[0] === 0x1f && headBytes[1] === 0x8b);
+
+      if (isGzip) {
+        if (typeof DecompressionStream === "undefined") {
+          backupStatus.textContent = "Browser tidak mendukung DecompressionStream Gzip.";
+          return;
+        }
+        const decompressedStream = file.stream().pipeThrough(new DecompressionStream("gzip"));
+        text = await new Response(decompressedStream).text();
+      } else {
+        text = await file.text();
+      }
+
       const parsed = JSON.parse(text);
       if (!parsed || typeof parsed !== "object" || (!Array.isArray(parsed.watchlist) && !Array.isArray(parsed.priceHistory))) {
         backupStatus.textContent = "Format file backup tidak valid.";

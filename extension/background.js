@@ -15,6 +15,7 @@ import {
   matchProductsWithTelemetry,
   relaxSearchQuery
 } from "./matcher.js";
+import { computeDHashFromUrl, visualSimilarity } from "./visual_hash.js";
 
 const GITHUB_REPO = "andiarman/shop";
 
@@ -180,6 +181,44 @@ async function setSessionCache(key, data) {
   });
 }
 
+async function promoteVisualGrayZoneMatches(sourceImageUrl, results, grayZoneCandidates, filterStats) {
+  if (!sourceImageUrl || !Array.isArray(grayZoneCandidates) || grayZoneCandidates.length === 0) {
+    return results;
+  }
+
+  const sourceHash = await computeDHashFromUrl(sourceImageUrl, 3000);
+  if (!sourceHash) return results;
+
+  const targets = grayZoneCandidates.slice(0, 5);
+  const settled = await Promise.allSettled(
+    targets.map(async (cand) => {
+      const candHash = await computeDHashFromUrl(cand.image_url, 3000);
+      if (!candHash) return null;
+      const sim = visualSimilarity(sourceHash, candHash);
+      return sim >= 0.85 ? { cand, sim } : null;
+    })
+  );
+
+  const promoted = [...results];
+  for (const entry of settled) {
+    if (entry.status !== "fulfilled" || !entry.value) continue;
+    const { cand, sim } = entry.value;
+    const { _textScore, _totalScore, ...cleanCand } = cand;
+    promoted.push({
+      ...cleanCand,
+      match_confidence: Math.max(0.75, Math.round(sim * 100) / 100),
+      visual_similarity: sim,
+      match_reason: "Cocok Visual + Harga"
+    });
+    filterStats.visual_matched = (filterStats.visual_matched || 0) + 1;
+    filterStats.dropped_fuzzy = Math.max(0, (filterStats.dropped_fuzzy || 0) - 1);
+  }
+
+  promoted.sort((a, b) => a.price - b.price);
+  filterStats.passed = promoted.length;
+  return promoted;
+}
+
 async function executeTokopediaCompare(
   query,
   source,
@@ -188,7 +227,8 @@ async function executeTokopediaCompare(
   preFetchedCandidates = null,
   pageError = "",
   preAdsFiltered = 0,
-  historyPoints = []
+  historyPoints = [],
+  sourceImageUrl = ""
 ) {
   const started = Date.now();
   const { corrected: effectiveQuery, wasCorrected } = correctBrandTypos(query);
@@ -257,12 +297,14 @@ async function executeTokopediaCompare(
     };
   }
 
-  let { results, anchorPrice, filter_stats } = matchProductsWithTelemetry(
+  let { results, anchorPrice, filter_stats, grayZoneCandidates } = matchProductsWithTelemetry(
     effectiveQuery,
     rawCandidates,
     Number(currentPrice) || 0,
     adsFiltered
   );
+
+  results = await promoteVisualGrayZoneMatches(sourceImageUrl, results, grayZoneCandidates, filter_stats);
 
   let relaxedQuery = null;
 
@@ -279,8 +321,14 @@ async function executeTokopediaCompare(
             Number(currentPrice) || 0,
             relaxedSearch.adsFiltered
           );
-          if (relaxedMatch.results.length > 0) {
-            results = relaxedMatch.results;
+          const relaxedPromoted = await promoteVisualGrayZoneMatches(
+            sourceImageUrl,
+            relaxedMatch.results,
+            relaxedMatch.grayZoneCandidates,
+            relaxedMatch.filter_stats
+          );
+          if (relaxedPromoted.length > 0) {
+            results = relaxedPromoted;
             anchorPrice = relaxedMatch.anchorPrice;
             filter_stats = relaxedMatch.filter_stats;
             rawCandidates = relaxedSearch.items;
@@ -344,7 +392,7 @@ async function executeTokopediaCompare(
 }
 
 async function handleComparePrices(
-  { query, source, currentPrice, preFetchedCandidates, pageError, adsFiltered, historyPoints },
+  { query, source, currentPrice, preFetchedCandidates, pageError, adsFiltered, historyPoints, sourceImageUrl },
   bypassSessionCache = false
 ) {
   const cleanQuery = String(query || "").trim();
@@ -377,7 +425,8 @@ async function handleComparePrices(
     preFetchedCandidates,
     pageError,
     adsFiltered,
-    historyPoints
+    historyPoints,
+    sourceImageUrl
   ).finally(() => {
     inFlightRequests.delete(cacheKey);
   });
