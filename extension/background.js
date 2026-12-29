@@ -9,7 +9,26 @@ const DEFAULT_SETTINGS = {
 
 const SESSION_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const UPDATE_CHECK_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const SELECTORS_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const UPDATE_ALARM_NAME = "cekharga_daily_update_check";
+
+const FALLBACK_SELECTORS = {
+  tokopedia: {
+    title: ['[data-testid="lblPDPDetailProductName"]', "h1"],
+    active_price: ['[data-testid="lblPDPDetailProductPrice"]'],
+    variant_label: ['[data-testid="lblPDPSelectedVariant"]']
+  },
+  shopee: {
+    title: ["h1", '[data-sqe="name"]', ".attM6y"],
+    active_price: [".pqTWkA", ".G27FPf", '[data-testid="pdp-price"]'],
+    variant_label: [".product-variation--selected"]
+  },
+  lazada: {
+    title: ["h1.pdp-mod-product-badge-title", "h1"],
+    active_price: [".pdp-price_type_normal", ".pdp-product-price span"],
+    variant_label: [".sku-prop-content .sku-variable-name-selected"]
+  }
+};
 
 /**
  * Compare two SemVer strings (e.g., "1.2.0" vs "1.1.9").
@@ -268,19 +287,73 @@ async function updateActionBadge(hasUpdate) {
   }
 }
 
+/**
+ * Fetch remote selectors.json from GitHub raw URL (cached 24h in chrome.storage.local).
+ */
+async function getRemoteSelectors(force = false) {
+  const settings = await getSettings();
+  const repo = settings.githubRepo;
+  const stored = await chrome.storage.local.get("remoteSelectorsCache");
+  const cache = stored.remoteSelectorsCache;
+
+  if (
+    !force &&
+    cache &&
+    cache.repo === repo &&
+    cache.selectors &&
+    Date.now() - cache.fetchedAt < SELECTORS_CACHE_TTL_MS
+  ) {
+    return { ok: true, selectors: cache.selectors, fromCache: true };
+  }
+
+  if (!repo || !repo.includes("/")) {
+    return { ok: true, selectors: FALLBACK_SELECTORS, fromCache: false, fallback: true };
+  }
+
+  try {
+    const url = `https://raw.githubusercontent.com/${repo}/main/extension/selectors.json`;
+    const res = await fetch(url, { headers: { "Accept": "application/json" } });
+    if (!res.ok) {
+      return {
+        ok: true,
+        selectors: cache?.selectors || FALLBACK_SELECTORS,
+        fallback: true
+      };
+    }
+    const parsed = await res.json();
+    await chrome.storage.local.set({
+      remoteSelectorsCache: {
+        repo,
+        selectors: parsed,
+        fetchedAt: Date.now()
+      }
+    });
+    return { ok: true, selectors: parsed, fromCache: false };
+  } catch {
+    return {
+      ok: true,
+      selectors: cache?.selectors || FALLBACK_SELECTORS,
+      fallback: true
+    };
+  }
+}
+
 // Lifecycle & Alarm listeners
 chrome.runtime.onInstalled.addListener(() => {
   chrome.alarms.create(UPDATE_ALARM_NAME, { periodInMinutes: 60 * 24 });
   checkForUpdates(false);
+  getRemoteSelectors(true);
 });
 
 chrome.runtime.onStartup.addListener(() => {
   checkForUpdates(false);
+  getRemoteSelectors(false);
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === UPDATE_ALARM_NAME) {
     checkForUpdates(false);
+    getRemoteSelectors(true);
   }
 });
 
@@ -307,6 +380,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === "CLEAR_SESSION_CACHE") {
     chrome.storage.session.clear().then(() => sendResponse({ ok: true }));
+    return true;
+  }
+
+  if (message.type === "GET_SELECTORS") {
+    getRemoteSelectors(Boolean(message.force)).then(sendResponse);
     return true;
   }
 

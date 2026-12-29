@@ -1,18 +1,77 @@
 // CekHarga ID — Content Script (content.js)
-// SPA-aware PDP detection, title spam cleaner, Shadow DOM floating widget
+// Remote selectors, active variant price, URL-diff observer, Shadow DOM UX polish
 
 (() => {
   const HOST_ID = "cekharga-id-shadow-host";
   const LOADING_SLOW_THRESHOLD_MS = 4000;
 
+  const DEFAULT_SELECTORS = {
+    tokopedia: {
+      title: ['[data-testid="lblPDPDetailProductName"]', "h1"],
+      active_price: ['[data-testid="lblPDPDetailProductPrice"]'],
+      variant_label: ['[data-testid="lblPDPSelectedVariant"]']
+    },
+    shopee: {
+      title: ["h1", '[data-sqe="name"]', ".attM6y"],
+      active_price: [".pqTWkA", ".G27FPf", '[data-testid="pdp-price"]'],
+      variant_label: [".product-variation--selected"]
+    },
+    lazada: {
+      title: ["h1.pdp-mod-product-badge-title", "h1"],
+      active_price: [".pdp-price_type_normal", ".pdp-product-price span"],
+      variant_label: [".sku-prop-content .sku-variable-name-selected"]
+    }
+  };
+
+  let activeSelectors = DEFAULT_SELECTORS;
   let lastProcessedUrl = "";
   let slowTimerId = null;
   let debounceTimerId = null;
+  let currentSortMode = "cheapest"; // "cheapest" | "best_match"
+  let lastApiResponse = null;
+  let lastFromSessionCache = false;
   let currentWidgetState = {
     marketplace: null,
     cleanedTitle: "",
     currentPrice: 0
   };
+
+  /**
+   * Load remote selectors from background.js (24h cached in chrome.storage.local).
+   */
+  function loadRemoteSelectors() {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage({ type: "GET_SELECTORS", force: false }, (res) => {
+          if (chrome.runtime.lastError || !res?.ok || !res.selectors) {
+            resolve(DEFAULT_SELECTORS);
+            return;
+          }
+          activeSelectors = res.selectors;
+          resolve(activeSelectors);
+        });
+      } catch {
+        resolve(DEFAULT_SELECTORS);
+      }
+    });
+  }
+
+  /**
+   * Query the first non-empty text element from an array of CSS selectors.
+   */
+  function queryFirstText(selectors) {
+    if (!Array.isArray(selectors)) return "";
+    for (const sel of selectors) {
+      try {
+        const el = document.querySelector(sel);
+        const txt = el?.textContent?.trim();
+        if (txt) return txt;
+      } catch {
+        // Ignore invalid selector from remote config
+      }
+    }
+    return "";
+  }
 
   /**
    * Detect current marketplace from hostname.
@@ -39,17 +98,14 @@
     const path = url.pathname.toLowerCase();
 
     if (marketplace === "shopee") {
-      // Shopee PDP formats: /Product-Name-i.12345.67890 or /product/12345/67890
       return /-i\.\d+\.\d+/.test(path) || /^\/product\/\d+\/\d+/.test(path);
     }
 
     if (marketplace === "lazada") {
-      // Lazada PDP format: /products/product-slug-i123456-s789012.html or -i123456.html
       return /^\/products\/.+-i\d+(-s\d+)?\.html/.test(path);
     }
 
     if (marketplace === "tokopedia") {
-      // Tokopedia PDP format: /{shop-slug}/{product-slug} (2 segments, excluding non-PDP routes)
       const segments = path.split("/").filter(Boolean);
       if (segments.length < 2) return false;
 
@@ -79,22 +135,16 @@
     if (!rawTitle) return "";
 
     let cleaned = String(rawTitle)
-      // Remove bracketed tags like [COD], (PROMO), 【GARANSI】
       .replace(/\[[^\]]*\]|\([^)]*(?:promo|cod|gratis|diskon|ori|garansi|ready|termurah|flash)[^)]*\)|【[^】]*】/gi, " ")
-      // Remove common promotional spam phrases
       .replace(
         /\b(bisa cod|bayar di tempat|cod|termurah|promo|diskon|flash sale|best seller|terlaris|ready stock|siap kirim|free ongkir|gratis ongkir|original 100%|100% original|ori|garansi resmi|murah meriah|cuci gudang|special price|harga grosir)\b/gi,
         " "
       )
-      // Remove emojis & decorative symbols
       .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}★☆✔✓✅🔥⚡💥✨🎁🛒📦]/gu, " ")
-      // Replace separators with spaces
       .replace(/[|/\\~•·]+/g, " ")
-      // Collapse whitespace
       .replace(/\s+/g, " ")
       .trim();
 
-    // Limit query length to keep search & AI matching focused
     const words = cleaned.split(" ").filter(Boolean);
     if (words.length > 12) {
       cleaned = words.slice(0, 12).join(" ");
@@ -103,7 +153,7 @@
   }
 
   /**
-   * Parse IDR price string (e.g. "Rp18.500.000" or "Rp 18.500.000") into integer.
+   * Parse IDR price string (e.g. "Rp18.500.000") into integer.
    */
   function parseIdrPrice(text) {
     if (!text) return 0;
@@ -114,31 +164,12 @@
 
   /**
    * Extract product title & active variant price from DOM first, then JSON-LD fallback.
-   * Prioritizing DOM prevents variant/range price mismatches (e.g., 128GB vs 512GB).
    */
   function extractProductInfo(marketplace) {
-    let rawTitle = "";
-    let currentPrice = 0;
+    const mpSelectors = activeSelectors[marketplace] || DEFAULT_SELECTORS[marketplace] || {};
+    let rawTitle = queryFirstText(mpSelectors.title);
+    let currentPrice = parseIdrPrice(queryFirstText(mpSelectors.active_price));
 
-    // 1. Marketplace-specific DOM selectors (reflects currently selected variant)
-    if (marketplace === "tokopedia") {
-      const titleEl = document.querySelector('[data-testid="lblPDPDetailProductName"], h1');
-      rawTitle = titleEl?.textContent?.trim() || "";
-      const priceEl = document.querySelector('[data-testid="lblPDPDetailProductPrice"]');
-      currentPrice = parseIdrPrice(priceEl?.textContent);
-    } else if (marketplace === "shopee") {
-      const titleEl = document.querySelector('h1, [data-sqe="name"], .attM6y');
-      rawTitle = titleEl?.textContent?.trim() || "";
-      const priceEl = document.querySelector(".pqTWkA, .G27FPf, [data-testid='pdp-price']");
-      currentPrice = parseIdrPrice(priceEl?.textContent);
-    } else if (marketplace === "lazada") {
-      const titleEl = document.querySelector("h1.pdp-mod-product-badge-title, h1");
-      rawTitle = titleEl?.textContent?.trim() || "";
-      const priceEl = document.querySelector(".pdp-price_type_normal, .pdp-product-price span");
-      currentPrice = parseIdrPrice(priceEl?.textContent);
-    }
-
-    // 2. Fallback to JSON-LD structured data if DOM selectors missed title or price
     if (!rawTitle || !currentPrice) {
       const ldScripts = document.querySelectorAll('script[type="application/ld+json"]');
       for (const script of ldScripts) {
@@ -160,7 +191,6 @@
       }
     }
 
-    // 3. Fallback to document.title if H1 is not yet rendered
     if (!rawTitle) {
       rawTitle = document.title
         .replace(/\|\s*(Tokopedia|Shopee Indonesia|Lazada Indonesia).*$/i, "")
@@ -175,16 +205,10 @@
     };
   }
 
-  /**
-   * Format integer as IDR currency string.
-   */
   function formatRupiah(amount) {
     return "Rp" + (Number(amount) || 0).toLocaleString("id-ID");
   }
 
-  /**
-   * Remove widget cleanly when leaving PDP.
-   */
   function removeWidget() {
     if (slowTimerId) {
       clearTimeout(slowTimerId);
@@ -219,8 +243,8 @@
           box-sizing: border-box;
         }
         .card {
-          width: 340px;
-          max-height: 480px;
+          width: 356px;
+          max-height: 520px;
           background: #ffffff;
           color: #111827;
           border: 1px solid #e5e7eb;
@@ -241,7 +265,6 @@
           display: flex;
           align-items: center;
           justify-content: space-between;
-          cursor: pointer;
           user-select: none;
         }
         .brand {
@@ -250,6 +273,11 @@
           display: flex;
           align-items: center;
           gap: 6px;
+        }
+        .shortcut-hint {
+          font-size: 10px;
+          font-weight: 500;
+          opacity: 0.8;
         }
         .header-actions {
           display: flex;
@@ -280,13 +308,27 @@
           border: 1px solid #e5e7eb;
           border-radius: 8px;
           padding: 8px 10px;
-          font-size: 12px;
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
         }
-        .query-title {
+        .query-edit-row {
+          display: flex;
+          gap: 6px;
+        }
+        .query-input {
+          flex: 1;
+          padding: 5px 8px;
+          border: 1px solid #d1d5db;
+          border-radius: 6px;
+          font-size: 12px;
           font-weight: 600;
-          color: #1f2937;
-          margin-bottom: 2px;
-          word-break: break-word;
+          color: #111827;
+          background: #ffffff;
+          outline: none;
+        }
+        .query-input:focus {
+          border-color: #059669;
         }
         .query-meta {
           color: #6b7280;
@@ -297,12 +339,39 @@
           flex-direction: column;
           gap: 6px;
         }
+        .section-row {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+        }
         .section-label {
           font-size: 11px;
           font-weight: 700;
           text-transform: uppercase;
           letter-spacing: 0.4px;
           color: #6b7280;
+        }
+        .sort-toggle {
+          display: flex;
+          background: #f3f4f6;
+          border-radius: 6px;
+          padding: 2px;
+          gap: 2px;
+        }
+        .sort-btn {
+          border: none;
+          background: transparent;
+          color: #6b7280;
+          font-size: 10px;
+          font-weight: 600;
+          padding: 3px 7px;
+          border-radius: 5px;
+          cursor: pointer;
+        }
+        .sort-btn.active {
+          background: #ffffff;
+          color: #059669;
+          box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
         }
         .btn-row {
           display: flex;
@@ -313,9 +382,9 @@
           border: 1px solid #d1d5db;
           background: #ffffff;
           color: #111827;
-          padding: 7px 8px;
+          padding: 6px 8px;
           border-radius: 8px;
-          font-size: 12px;
+          font-size: 11px;
           font-weight: 600;
           cursor: pointer;
           text-align: center;
@@ -331,6 +400,10 @@
         }
         .btn-primary:hover {
           background: #047857;
+        }
+        .btn-compact {
+          flex: 0 0 auto;
+          padding: 5px 10px;
         }
         .status-box {
           padding: 10px;
@@ -402,15 +475,28 @@
           -webkit-box-orient: vertical;
           overflow: hidden;
         }
-        .result-bottom {
+        .result-mid {
           display: flex;
           justify-content: space-between;
-          align-items: baseline;
+          align-items: center;
+          gap: 6px;
         }
         .price {
           font-size: 14px;
           font-weight: 700;
           color: #059669;
+        }
+        .savings-badge {
+          font-size: 10px;
+          font-weight: 700;
+          background: #dcfce7;
+          color: #15803d;
+          padding: 2px 6px;
+          border-radius: 6px;
+        }
+        .more-expensive {
+          font-size: 10px;
+          color: #9ca3af;
         }
         .shop-meta {
           font-size: 11px;
@@ -419,15 +505,21 @@
       </style>
       <div class="card" id="card">
         <div class="header" id="header">
-          <div class="brand">CekHarga ID</div>
+          <div class="brand">
+            <span>CekHarga ID</span>
+            <span class="shortcut-hint">(Alt+C)</span>
+          </div>
           <div class="header-actions">
             <button class="icon-btn" id="refresh-btn" title="Muat ulang perbandingan">Refresh</button>
-            <button class="icon-btn" id="toggle-btn" title="Perkecil/Perbesar">_</button>
+            <button class="icon-btn" id="toggle-btn" title="Perkecil/Perbesar (Alt+C)">_</button>
           </div>
         </div>
         <div class="body">
           <div class="query-box">
-            <div class="query-title" id="query-title">-</div>
+            <div class="query-edit-row">
+              <input class="query-input" id="query-input" type="text" placeholder="Edit kata kunci produk..." />
+              <button class="btn btn-primary btn-compact" id="research-btn">Cari</button>
+            </div>
             <div class="query-meta" id="query-meta">-</div>
           </div>
 
@@ -441,7 +533,13 @@
             </div>
           </div>
 
-          <div class="section-label">Mode Live API (Deterministic Matcher)</div>
+          <div class="section-row">
+            <div class="section-label">Mode Live API</div>
+            <div class="sort-toggle">
+              <button class="sort-btn active" id="sort-cheapest">Termurah</button>
+              <button class="sort-btn" id="sort-best">Paling Cocok</button>
+            </div>
+          </div>
           <div id="live-container">
             <div class="status-box">Memulai...</div>
           </div>
@@ -453,11 +551,31 @@
     const toggleBtn = shadow.getElementById("toggle-btn");
     const refreshBtn = shadow.getElementById("refresh-btn");
     const quickAllBtn = shadow.getElementById("quick-all-btn");
+    const queryInput = shadow.getElementById("query-input");
+    const researchBtn = shadow.getElementById("research-btn");
+    const sortCheapestBtn = shadow.getElementById("sort-cheapest");
+    const sortBestBtn = shadow.getElementById("sort-best");
 
     toggleBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       card.classList.toggle("collapsed");
       toggleBtn.textContent = card.classList.contains("collapsed") ? "+" : "_";
+    });
+
+    const triggerManualSearch = () => {
+      const edited = queryInput.value.trim();
+      if (edited) {
+        currentWidgetState.cleanedTitle = edited;
+        runLiveCompare(shadow);
+      }
+    };
+
+    researchBtn.addEventListener("click", triggerManualSearch);
+    queryInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        triggerManualSearch();
+      }
     });
 
     refreshBtn.addEventListener("click", (e) => {
@@ -488,12 +606,25 @@
       });
     });
 
+    const setSortMode = (mode) => {
+      currentSortMode = mode;
+      sortCheapestBtn.classList.toggle("active", mode === "cheapest");
+      sortBestBtn.classList.toggle("active", mode === "best_match");
+      if (lastApiResponse) {
+        renderApiResults(
+          shadow.getElementById("live-container"),
+          lastApiResponse,
+          lastFromSessionCache
+        );
+      }
+    };
+
+    sortCheapestBtn.addEventListener("click", () => setSortMode("cheapest"));
+    sortBestBtn.addEventListener("click", () => setSortMode("best_match"));
+
     return shadow;
   }
 
-  /**
-   * Escape HTML special characters before inserting into Shadow DOM.
-   */
   function escapeHtml(str) {
     return String(str || "")
       .replace(/&/g, "&amp;")
@@ -502,13 +633,10 @@
       .replace(/"/g, "&quot;");
   }
 
-  /**
-   * Trigger Live API comparison via background.js and render results.
-   */
   function runLiveCompare(shadow) {
     const container = shadow.getElementById("live-container");
     if (!currentWidgetState.cleanedTitle) {
-      container.innerHTML = `<div class="status-box status-err">Judul produk tidak terbaca. Gunakan Mode Cepat di atas.</div>`;
+      container.innerHTML = `<div class="status-box status-err">Judul produk tidak terbaca. Ketik kata kunci manual di atas atau gunakan Mode Cepat.</div>`;
       return;
     }
 
@@ -548,14 +676,29 @@
           return;
         }
 
-        renderApiResults(container, res.data, res.fromSessionCache);
+        lastApiResponse = res.data;
+        lastFromSessionCache = Boolean(res.fromSessionCache);
+        renderApiResults(container, res.data, lastFromSessionCache);
       }
     );
   }
 
-  /**
-   * Render API results matching docs/API_CONTRACT.md.
-   */
+  function renderPriceDiffBadge(itemPrice, anchorPrice) {
+    if (!anchorPrice || anchorPrice <= 0 || !itemPrice || itemPrice <= 0) {
+      return "";
+    }
+    const diff = itemPrice - anchorPrice;
+    if (diff < 0) {
+      const saved = Math.abs(diff);
+      const pct = Math.round((saved / anchorPrice) * 100);
+      return `<span class="savings-badge">Hemat ${formatRupiah(saved)} (-${pct}%)</span>`;
+    }
+    if (diff > 0) {
+      return `<span class="more-expensive">+${formatRupiah(diff)}</span>`;
+    }
+    return `<span class="more-expensive">Harga sama</span>`;
+  }
+
   function renderApiResults(container, data, fromSessionCache) {
     const parts = [];
 
@@ -567,20 +710,35 @@
       );
     }
 
-    const results = Array.isArray(data.results) ? data.results : [];
-    if (results.length === 0) {
+    const rawResults = Array.isArray(data.results) ? [...data.results] : [];
+    if (rawResults.length === 0) {
       parts.push(
-        `<div class="status-box">Tidak ditemukan produk identik di rentang harga wajar. Coba Mode Cepat di atas.</div>`
+        `<div class="status-box">Tidak ditemukan produk identik. Edit kata kunci di atas atau coba Mode Cepat.</div>`
       );
       container.innerHTML = parts.join("");
       return;
     }
 
+    if (currentSortMode === "best_match") {
+      rawResults.sort((a, b) => {
+        const confDiff = (Number(b.match_confidence) || 0) - (Number(a.match_confidence) || 0);
+        if (Math.abs(confDiff) > 0.01) return confDiff;
+        if (Boolean(b.is_official) !== Boolean(a.is_official)) {
+          return b.is_official ? 1 : -1;
+        }
+        return (Number(a.price) || 0) - (Number(b.price) || 0);
+      });
+    } else {
+      rawResults.sort((a, b) => (Number(a.price) || 0) - (Number(b.price) || 0));
+    }
+
     const cacheLabel = fromSessionCache || data.cached ? " • Cache" : "";
-    const metaInfo = `${results.length} produk cocok (${data.meta?.elapsed_ms || 0} ms${cacheLabel})`;
+    const metaInfo = `${rawResults.length} produk cocok (${data.meta?.elapsed_ms || 0} ms${cacheLabel})`;
     parts.push(`<div class="query-meta">${escapeHtml(metaInfo)}</div>`);
 
-    const listHtml = results
+    const anchorPrice = currentWidgetState.currentPrice || data.anchor_price || 0;
+
+    const listHtml = rawResults
       .slice(0, 8)
       .map((item) => {
         const mpClass = `mp-${escapeHtml(item.marketplace)}`;
@@ -588,9 +746,11 @@
         const matchPct = Math.round((Number(item.match_confidence) || 0) * 100);
         const matchBadge = matchPct > 0 ? `<span class="shop-meta">Cocok ${matchPct}%</span>` : "";
         const discount = item.discount_percent > 0 ? ` (-${item.discount_percent}%)` : "";
+        const diffBadge = renderPriceDiffBadge(item.price, anchorPrice);
         const shopMeta = item.shop_location
           ? `${item.shop_name} • ${item.shop_location}`
           : item.shop_name;
+
         return `
           <a class="result-item" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">
             <div class="result-top">
@@ -601,10 +761,11 @@
               ${matchBadge}
             </div>
             <div class="result-title">${escapeHtml(item.title)}</div>
-            <div class="result-bottom">
+            <div class="result-mid">
               <span class="price">${formatRupiah(item.price)}${escapeHtml(discount)}</span>
-              <span class="shop-meta">${escapeHtml(shopMeta)}</span>
+              ${diffBadge}
             </div>
+            <div class="shop-meta">${escapeHtml(shopMeta)}</div>
           </a>
         `;
       })
@@ -614,25 +775,23 @@
     container.innerHTML = parts.join("");
   }
 
-  /**
-   * Evaluate current URL & DOM; mount or unmount Shadow DOM widget.
-   */
-  function evaluatePage() {
+  async function evaluatePage() {
     const url = window.location.href;
     const marketplace = detectMarketplace(window.location.hostname);
 
     if (!marketplace || !isProductDetailPage(url, marketplace)) {
       lastProcessedUrl = url;
+      lastApiResponse = null;
       removeWidget();
       return;
     }
 
+    await loadRemoteSelectors();
     const info = extractProductInfo(marketplace);
     if (!info.cleanedTitle && url === lastProcessedUrl) {
       return;
     }
 
-    // Avoid re-fetching if same URL and title already loaded
     if (
       url === lastProcessedUrl &&
       document.getElementById(HOST_ID) &&
@@ -649,7 +808,7 @@
     };
 
     const shadow = ensureShadowWidget();
-    shadow.getElementById("query-title").textContent = info.cleanedTitle || "(Judul belum terbaca)";
+    shadow.getElementById("query-input").value = info.cleanedTitle || "";
     shadow.getElementById("query-meta").textContent = `Asal: ${marketplace.toUpperCase()} • Harga saat ini: ${
       info.currentPrice > 0 ? formatRupiah(info.currentPrice) : "Tidak terdeteksi"
     }`;
@@ -662,7 +821,21 @@
     debounceTimerId = setTimeout(evaluatePage, 600);
   }
 
-  // SPA navigation hooks + MutationObserver
+  // Keyboard shortcut: Alt + C toggles widget collapse/expand
+  window.addEventListener("keydown", (e) => {
+    if (e.altKey && e.key.toLowerCase() === "c") {
+      const host = document.getElementById(HOST_ID);
+      if (!host || !host.shadowRoot) return;
+      const card = host.shadowRoot.getElementById("card");
+      const toggleBtn = host.shadowRoot.getElementById("toggle-btn");
+      if (card && toggleBtn) {
+        card.classList.toggle("collapsed");
+        toggleBtn.textContent = card.classList.contains("collapsed") ? "+" : "_";
+      }
+    }
+  });
+
+  // SPA navigation hooks + lightweight URL-only MutationObserver
   const originalPushState = history.pushState;
   history.pushState = function (...args) {
     originalPushState.apply(this, args);
@@ -677,7 +850,6 @@
 
   window.addEventListener("popstate", scheduleEvaluation);
 
-  // Lightweight URL-only MutationObserver (avoids re-evaluating on infinite-scroll DOM changes)
   const observer = new MutationObserver(() => {
     if (window.location.href !== lastProcessedUrl) {
       scheduleEvaluation();
@@ -689,6 +861,5 @@
     subtree: true
   });
 
-  // Initial run
   scheduleEvaluation();
 })();

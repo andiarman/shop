@@ -3,12 +3,14 @@
 import asyncio
 from collections import defaultdict, deque
 import hmac
+import json
 import logging
 import time
 from typing import Optional
+import uuid
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from cache import PriceCache
 from config import Settings, get_settings
@@ -19,7 +21,7 @@ from connectors import (
     TokopediaConnector,
 )
 from connectors.base import MarketplaceName
-from matcher import filter_by_anchor_price, match_products_deterministic
+from matcher import match_products_with_telemetry
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("cekharga.api")
@@ -29,6 +31,8 @@ app = FastAPI(
     version="1.0.0",
     description="Async price aggregator & Zero-AI deterministic matcher for Indonesian e-commerce.",
 )
+
+SERVER_START_TIME = time.monotonic()
 
 # In-memory sliding window rate limiter & in-flight request coalescing
 _rate_buckets: dict[str, deque[float]] = defaultdict(deque)
@@ -51,6 +55,7 @@ class CompareMeta(BaseModel):
     after_anchor_filter: int
     after_ai_match: int
     elapsed_ms: int
+    filter_stats: dict[str, int] = Field(default_factory=dict)
 
 
 class CompareResponse(BaseModel):
@@ -118,6 +123,22 @@ async def health_check(settings: Settings = Depends(get_settings)) -> dict[str, 
     }
 
 
+@app.get("/health/detailed")
+async def detailed_health_check(
+    _api_key: str = Depends(verify_api_key),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Protected health endpoint exposing Redis status, connector mode, and uptime."""
+    cache = PriceCache(settings)
+    redis_status = await cache.ping()
+    return {
+        "status": "ok",
+        "redis": redis_status,
+        "connector_mode": settings.connector_mode,
+        "uptime_seconds": round(time.monotonic() - SERVER_START_TIME, 2),
+    }
+
+
 async def _execute_compare_pipeline(
     q: str,
     source: MarketplaceName,
@@ -152,8 +173,11 @@ async def _execute_compare_pipeline(
             candidates.extend(outcome)
 
     total_candidates = len(candidates)
-    anchor_filtered, resolved_anchor_price = filter_by_anchor_price(candidates, current_price)
-    matched_results = match_products_deterministic(q, anchor_filtered, resolved_anchor_price)
+    matched_results, resolved_anchor_price, filter_stats = match_products_with_telemetry(
+        source_title=q,
+        candidates=candidates,
+        current_price=current_price,
+    )
     sorted_results = sorted(matched_results, key=lambda item: item.price)
     elapsed_ms = int((time.perf_counter() - started) * 1000)
 
@@ -168,9 +192,10 @@ async def _execute_compare_pipeline(
         results=sorted_results,
         meta=CompareMeta(
             total_candidates=total_candidates,
-            after_anchor_filter=len(anchor_filtered),
+            after_anchor_filter=total_candidates - filter_stats["dropped_anchor"],
             after_ai_match=len(sorted_results),
             elapsed_ms=elapsed_ms,
+            filter_stats=filter_stats,
         ),
     )
 
@@ -178,6 +203,32 @@ async def _execute_compare_pipeline(
         await cache.set(cache_key, response.model_dump())
 
     return response
+
+
+def _log_compare_event(
+    request_id: str,
+    query: str,
+    source: str,
+    cache_hit: bool,
+    duration_ms: int,
+    failed_sources: list[str],
+    filter_stats: dict[str, int],
+) -> None:
+    """Emit structured JSON log for every /api/compare request."""
+    logger.info(
+        json.dumps(
+            {
+                "event": "api_compare",
+                "request_id": request_id,
+                "query": query,
+                "source": source,
+                "cache_hit": cache_hit,
+                "duration_ms": duration_ms,
+                "failed_sources": failed_sources,
+                "filter_stats": filter_stats,
+            }
+        )
+    )
 
 
 @app.get("/api/compare", response_model=CompareResponse)
@@ -189,25 +240,57 @@ async def compare_prices(
     settings: Settings = Depends(get_settings),
 ) -> CompareResponse:
     """Aggregate prices from Tokopedia, Shopee, and Lazada with cache & request coalescing."""
+    req_started = time.perf_counter()
+    request_id = uuid.uuid4().hex[:12]
     cache = PriceCache(settings)
     cache_key = cache.build_key(q, source, current_price, settings.connector_mode)
 
     cached_payload = await cache.get(cache_key)
     if cached_payload:
         cached_payload["cached"] = True
-        return CompareResponse(**cached_payload)
+        resp = CompareResponse(**cached_payload)
+        _log_compare_event(
+            request_id=request_id,
+            query=q,
+            source=source,
+            cache_hit=True,
+            duration_ms=int((time.perf_counter() - req_started) * 1000),
+            failed_sources=resp.failed_sources,
+            filter_stats=resp.meta.filter_stats,
+        )
+        return resp
 
     # In-flight request coalescing: deduplicate concurrent identical queries
     existing_task = _in_flight_requests.get(cache_key)
     if existing_task and not existing_task.done():
-        return await asyncio.shield(existing_task)
+        resp = await asyncio.shield(existing_task)
+        _log_compare_event(
+            request_id=request_id,
+            query=q,
+            source=source,
+            cache_hit=False,
+            duration_ms=int((time.perf_counter() - req_started) * 1000),
+            failed_sources=resp.failed_sources,
+            filter_stats=resp.meta.filter_stats,
+        )
+        return resp
 
     task = asyncio.create_task(
         _execute_compare_pipeline(q, source, current_price, cache, cache_key, settings)
     )
     _in_flight_requests[cache_key] = task
     try:
-        return await asyncio.shield(task)
+        resp = await asyncio.shield(task)
+        _log_compare_event(
+            request_id=request_id,
+            query=q,
+            source=source,
+            cache_hit=False,
+            duration_ms=int((time.perf_counter() - req_started) * 1000),
+            failed_sources=resp.failed_sources,
+            filter_stats=resp.meta.filter_stats,
+        )
+        return resp
     finally:
         if _in_flight_requests.get(cache_key) is task and task.done():
             _in_flight_requests.pop(cache_key, None)

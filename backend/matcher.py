@@ -1,8 +1,8 @@
-"""100% Zero-AI Deterministic Product Matcher (4-Layer Pipeline)."""
+"""100% Zero-AI Deterministic Product Matcher (4-Layer Hardened Pipeline)."""
 
 import re
 import statistics
-from typing import List, Set, Tuple
+from typing import Dict, List, Set, Tuple
 from rapidfuzz import fuzz
 
 from connectors.base import ProductCandidate
@@ -30,9 +30,9 @@ NOISE_WORDS: Set[str] = {
     "jual", "bisa", "fast", "respon", "official", "store", "mall", "100",
 }
 
-# Regex for capacity/weight/quantity units (e.g., 128gb, 500ml, 250g, 2pcs, 1kg)
+# Regex for capacity/weight/quantity units (excluding multi-pack pcs handled by bundle guard)
 SPEC_PATTERN = re.compile(
-    r"\b(\d+(?:\.\d+)?)\s*(gb|tb|mb|ml|l|liter|g|gr|gram|kg|pcs|pack|dus|box|inch|in|cm|mm|w|watt|mah)\b",
+    r"\b(\d+(?:\.\d+)?)\s*(gb|tb|mb|ml|l|liter|g|gr|gram|kg|inch|in|cm|mm|w|watt|mah)\b",
     re.IGNORECASE,
 )
 
@@ -41,6 +41,25 @@ MODEL_CODE_PATTERN = re.compile(
     r"\b(?=[a-z0-9\-]*[a-z])(?=[a-z0-9\-]*\d)[a-z0-9\-]{2,15}\b",
     re.IGNORECASE,
 )
+
+# Multi-pack / bundling patterns
+BUNDLE_KEYWORDS_PATTERN = re.compile(
+    r"\b(bundling|bundle|combo|twin\s*pack|buy\s*\d+\s*get\s*\d+|b1g1)\b",
+    re.IGNORECASE,
+)
+BUNDLE_COUNT_PATTERNS = [
+    re.compile(r"\b(\d+)\s*(?:pcs|pack|botol|kotak|box|sachet|buah)\b", re.IGNORECASE),
+    re.compile(r"\b(?:isi|paket|set|pack\s*of)\s*(\d+)\b", re.IGNORECASE),
+    re.compile(r"\b[x×]\s*(\d+)\b", re.IGNORECASE),
+    re.compile(r"\b(\d+)\s*[x×]\b", re.IGNORECASE),
+]
+
+
+def _format_num(val: float) -> str:
+    """Format float cleanly without trailing .0 when integer."""
+    if abs(val - round(val)) < 1e-6:
+        return str(int(round(val)))
+    return f"{val:g}"
 
 
 def normalize_text(text: str) -> str:
@@ -53,27 +72,78 @@ def normalize_text(text: str) -> str:
 
 
 def extract_specs(text: str) -> Set[str]:
-    """Extract normalized unit specifications (e.g., '250gr' -> '250g')."""
+    """
+    Extract and normalize unit specifications with equivalence conversion:
+    - 1kg == 1000g
+    - 1l / 1liter == 1000ml
+    - 1tb == 1000gb
+    """
     specs: Set[str] = set()
-    for val, unit in SPEC_PATTERN.findall(text.lower()):
-        unit = unit.lower()
-        if unit in ("gr", "gram"):
+    for raw_val, raw_unit in SPEC_PATTERN.findall(text.lower()):
+        val = float(raw_val)
+        unit = raw_unit.lower()
+
+        if unit in ("gr", "gram", "g"):
             unit = "g"
-        elif unit == "liter":
-            unit = "l"
+        elif unit == "kg":
+            val *= 1000.0
+            unit = "g"
+        elif unit in ("l", "liter"):
+            val *= 1000.0
+            unit = "ml"
+        elif unit == "tb":
+            val *= 1000.0
+            unit = "gb"
         elif unit == "watt":
             unit = "w"
         elif unit == "in":
             unit = "inch"
-        specs.add(f"{val}{unit}")
+
+        specs.add(f"{_format_num(val)}{unit}")
     return specs
 
 
 def extract_model_codes(text: str) -> Set[str]:
-    """Extract alphanumeric model codes while excluding unit specifications."""
-    specs = extract_specs(text)
+    """Extract alphanumeric model codes while excluding unit specifications and bundle tokens."""
+    raw_unit_tokens = {
+        f"{v.lower()}{u.lower()}" for v, u in SPEC_PATTERN.findall(text.lower())
+    }
     raw_codes = {m.lower().replace("-", "") for m in MODEL_CODE_PATTERN.findall(text)}
-    return {c for c in raw_codes if c not in specs}
+    return {
+        c for c in raw_codes
+        if c not in raw_unit_tokens
+        and not re.match(r"^\d+(?:pcs|pack|x)$", c)
+        and not re.match(r"^x\d+$", c)
+    }
+
+
+def extract_bundle_info(text: str) -> Tuple[bool, int]:
+    """Detect whether a title represents a multi-pack or bundle and return item count."""
+    has_bundle_kw = bool(BUNDLE_KEYWORDS_PATTERN.search(text))
+    counts: List[int] = []
+    for pattern in BUNDLE_COUNT_PATTERNS:
+        for match in pattern.findall(text):
+            n = int(match)
+            if n >= 2:
+                counts.append(n)
+
+    if counts:
+        return True, max(counts)
+    if has_bundle_kw:
+        return True, 2
+    return False, 1
+
+
+def has_bundle_mismatch(source_raw: str, candidate_raw: str) -> bool:
+    """Reject if one product is single-unit and the other is a bundle/multi-pack, or counts differ."""
+    src_is_bundle, src_count = extract_bundle_info(source_raw)
+    cand_is_bundle, cand_count = extract_bundle_info(candidate_raw)
+
+    if src_is_bundle != cand_is_bundle:
+        return True
+    if src_is_bundle and cand_is_bundle and src_count != cand_count:
+        return True
+    return False
 
 
 def has_trap_mismatch(source_raw: str, candidate_raw: str) -> Tuple[bool, str]:
@@ -113,19 +183,29 @@ def filter_by_anchor_price(
     return filtered, anchor
 
 
-def match_products_deterministic(
+def match_products_with_telemetry(
     source_title: str,
     candidates: List[ProductCandidate],
-    anchor_price: int = 0,
-) -> List[ProductCandidate]:
+    current_price: int = 0,
+) -> Tuple[List[ProductCandidate], int, Dict[str, int]]:
     """
-    Match products 100% deterministically without AI APIs:
-    1. Negative Keyword Gate (anti-accessory/used/DP)
-    2. Spec & Model Code Conflict Check
-    3. RapidFuzz Token Set/Sort + Price Proximity Scoring
+    Run full 4-Layer Deterministic Pipeline and return (matched, anchor_price, filter_stats).
     """
+    stats: Dict[str, int] = {
+        "raw": len(candidates),
+        "dropped_anchor": 0,
+        "dropped_trap": 0,
+        "dropped_spec": 0,
+        "dropped_bundle": 0,
+        "dropped_fuzzy": 0,
+        "passed": 0,
+    }
+
     if not candidates:
-        return []
+        return [], max(0, current_price), stats
+
+    anchor_filtered, anchor_price = filter_by_anchor_price(candidates, current_price)
+    stats["dropped_anchor"] = len(candidates) - len(anchor_filtered)
 
     src_norm = normalize_text(source_title)
     src_specs = extract_specs(source_title)
@@ -133,33 +213,42 @@ def match_products_deterministic(
 
     matched: List[ProductCandidate] = []
 
-    for cand in candidates:
-        # Layer 1: Anti-accessory / trap gate
+    for cand in anchor_filtered:
+        # Layer 2: Negative Keyword Gate
         is_trap, _trap_reason = has_trap_mismatch(source_title, cand.title)
         if is_trap:
+            stats["dropped_trap"] += 1
             continue
 
-        # Layer 2a: Spec conflict check (e.g., 128gb vs 256gb, 100ml vs 500ml)
+        # Layer 2b: Multi-Pack / Bundle Guard
+        if has_bundle_mismatch(source_title, cand.title):
+            stats["dropped_bundle"] += 1
+            continue
+
+        # Layer 3a: Unit-equivalent spec conflict check
         cand_specs = extract_specs(cand.title)
         if src_specs and cand_specs and src_specs.isdisjoint(cand_specs):
+            stats["dropped_spec"] += 1
             continue
 
-        # Layer 2b: Alphanumeric model code match (e.g., r50i, g304, s24)
+        # Layer 3b: Alphanumeric model code check (e.g., r50i vs r50i nc)
         cand_models = extract_model_codes(cand.title)
         model_bonus = 0.0
         if src_models:
-            if src_models.intersection(cand_models):
+            if src_models == cand_models:
+                model_bonus = 0.25
+            elif src_models.issubset(cand_models) and len(cand_models) == len(src_models):
                 model_bonus = 0.25
             elif cand_models:
+                stats["dropped_spec"] += 1
                 continue
 
-        # Layer 3: RapidFuzz Similarity (0.0 - 1.0)
+        # Layer 4: RapidFuzz Similarity + Price Proximity
         cand_norm = normalize_text(cand.title)
         token_set = fuzz.token_set_ratio(src_norm, cand_norm) / 100.0
         token_sort = fuzz.token_sort_ratio(src_norm, cand_norm) / 100.0
         text_score = (token_set * 0.65) + (token_sort * 0.35)
 
-        # Price proximity bonus (0.0 - 0.15)
         price_bonus = 0.0
         if anchor_price > 0 and cand.price > 0:
             diff_ratio = abs(cand.price - anchor_price) / anchor_price
@@ -174,5 +263,22 @@ def match_products_deterministic(
                 + (" + kode model cocok" if model_bonus > 0 else "")
             )
             matched.append(cand)
+        else:
+            stats["dropped_fuzzy"] += 1
 
+    stats["passed"] = len(matched)
+    return matched, anchor_price, stats
+
+
+def match_products_deterministic(
+    source_title: str,
+    candidates: List[ProductCandidate],
+    anchor_price: int = 0,
+) -> List[ProductCandidate]:
+    """Convenience wrapper returning only matched candidates (already anchor-filtered)."""
+    matched, _anchor, _stats = match_products_with_telemetry(
+        source_title=source_title,
+        candidates=candidates,
+        current_price=anchor_price,
+    )
     return matched

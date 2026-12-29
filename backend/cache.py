@@ -55,3 +55,14 @@ class PriceCache:
             await self._client.setex(key, self.ttl_seconds, json.dumps(payload))
         except Exception as exc:
             logger.warning("Upstash Redis SETEX failed: %s", exc)
+
+    async def ping(self) -> str:
+        """Check Upstash Redis connectivity status."""
+        if not self._client:
+            return "disabled"
+        try:
+            await self._client.ping()
+            return "connected"
+        except Exception as exc:
+            logger.warning("Upstash Redis PING failed: %s", exc)
+            return "error"

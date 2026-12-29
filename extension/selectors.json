@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "tokopedia": {
+    "title": [
+      "[data-testid=\"lblPDPDetailProductName\"]",
+      "h1[data-unify=\"Typography\"]",
+      "h1"
+    ],
+    "active_price": [
+      "[data-testid=\"lblPDPDetailProductPrice\"]",
+      "[data-testid=\"pdpProductPrice\"]",
+      ".price"
+    ],
+    "variant_label": [
+      "[data-testid=\"lblPDPSelectedVariant\"]",
+      "[data-testid=\"pdpVariantContainer\"] [aria-checked=\"true\"]"
+    ]
+  },
+  "shopee": {
+    "title": [
+      "h1",
+      "[data-sqe=\"name\"]",
+      ".attM6y"
+    ],
+    "active_price": [
+      ".pqTWkA",
+      ".G27FPf",
+      "[data-testid=\"pdp-price\"]",
+      ".IZPeQz"
+    ],
+    "variant_label": [
+      ".product-variation--selected",
+      "button[aria-disabled=\"false\"][aria-selected=\"true\"]"
+    ]
+  },
+  "lazada": {
+    "title": [
+      "h1.pdp-mod-product-badge-title",
+      ".pdp-mod-product-badge-title",
+      "h1"
+    ],
+    "active_price": [
+      ".pdp-price_type_normal",
+      ".pdp-product-price span",
+      ".pdp-price"
+    ],
+    "variant_label": [
+      ".sku-prop-content .sku-variable-name-selected",
+      ".sku-prop-selection"
+    ]
+  }
+}
