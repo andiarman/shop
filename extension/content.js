@@ -78,6 +78,8 @@
   let lastFromSessionCache = false;
   let currentDisplayedResults = [];
   const loadedIntelCache = new Map();
+  const intelInFlight = new Set();
+  const intelFailedGuard = new Set();
   let currentWidgetState = {
     marketplace: null,
     cleanedTitle: "",
@@ -133,7 +135,7 @@
     if (userIsland && shopIsland && userIsland === shopIsland) {
       return `<span class="loc-badge loc-island">Satu Pulau</span>`;
     }
-    return "";
+    return `<span class="loc-badge loc-inter">Antarpulau</span>`;
   }
 
   function queryFirstText(selectors) {
@@ -519,6 +521,8 @@
         }
         .results-list { display: flex; flex-direction: column; gap: 8px; }
         .result-card {
+          position: relative;
+          overflow: hidden;
           border: 1px solid #e5e7eb;
           border-radius: 10px;
           padding: 9px 10px;
@@ -556,6 +560,8 @@
           color: #1f2937;
           font-size: 12px;
           font-weight: 600;
+          word-break: break-word;
+          padding-right: 4px;
           display: -webkit-box;
           -webkit-line-clamp: 2;
           -webkit-box-orient: vertical;
@@ -584,6 +590,7 @@
         .loc-badge { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 5px; }
         .loc-local { background: #dbeafe; color: #1d4ed8; }
         .loc-island { background: #e0e7ff; color: #4338ca; }
+        .loc-inter { background: #fef3c7; color: #92400e; }
         .card-footer-actions {
           display: flex;
           justify-content: space-between;
@@ -1056,7 +1063,9 @@
       const isPreOrder = /\b(po|pre[\s-]*order)\b/i.test(labelTextAll) || /\b(po|pre[\s-]*order)\b/i.test(p.name || "");
       const hasVoucher = /\b(cashback|voucher|kupon|hemat)\b/i.test(labelTextAll);
       const hasWholesaleLabel = /\bgrosir\b/i.test(labelTextAll);
-      const soldLabel = labels.find((l) => l.position === "ri_product_credibility" || /terjual/i.test(l.title || ""));
+      const soldLabel = labels.find(
+        (l) => l.position === "ri_product_credibility" || l.position === "integrity" || /terjual/i.test(l.title || "")
+      );
       const soldText = String(soldLabel?.title || "").trim();
 
       let shopTierLabel = "Regular";
@@ -1161,7 +1170,9 @@
 
     const rawWeight = Number(basic?.weight || 0);
     const weightUnit = String(basic?.weightUnit || "GR").toLowerCase();
-    const weightGrams = weightUnit.includes("kg") ? Math.round(rawWeight * 1000) : Math.round(rawWeight);
+    const weightGrams = (weightUnit.includes("kg") || weightUnit.includes("kilo"))
+      ? Math.round(rawWeight * 1000)
+      : Math.round(rawWeight);
 
     return {
       productId: String(basic?.productID || ""),
@@ -1594,28 +1605,50 @@
           return;
         }
 
-        panel.innerHTML = `<div class="shop-meta">Memuat varian & analisis ulasan...</div>`;
-        const { detail, reviews } = await fetchDetailAndReviewsFromPage(candidate);
+        if (intelFailedGuard.has(candidate.id)) {
+          panel.innerHTML = `<div class="shop-meta" style="color:#b91c1c;">Detail gagal dimuat sebelumnya (dihentikan untuk mencegah spam request).</div>`;
+          return;
+        }
 
-        chrome.runtime.sendMessage(
-          {
-            type: "GET_PRODUCT_INTELLIGENCE",
-            payload: {
-              candidate,
-              preFetchedDetail: detail,
-              preFetchedReviews: reviews,
-              attemptedPageFetch: true
+        if (intelInFlight.has(candidate.id)) {
+          return;
+        }
+
+        intelInFlight.add(candidate.id);
+        btn.disabled = true;
+        panel.innerHTML = `<div class="shop-meta">Memuat varian & analisis ulasan...</div>`;
+
+        try {
+          const { detail, reviews } = await fetchDetailAndReviewsFromPage(candidate);
+
+          chrome.runtime.sendMessage(
+            {
+              type: "GET_PRODUCT_INTELLIGENCE",
+              payload: {
+                candidate,
+                preFetchedDetail: detail,
+                preFetchedReviews: reviews,
+                attemptedPageFetch: true
+              }
+            },
+            (res) => {
+              intelInFlight.delete(candidate.id);
+              btn.disabled = false;
+              if (chrome.runtime.lastError || !res?.ok) {
+                intelFailedGuard.add(candidate.id);
+                panel.innerHTML = `<div class="shop-meta" style="color:#b91c1c;">${escapeHtml(res?.error || "Gagal memuat detail produk.")}</div>`;
+                return;
+              }
+              loadedIntelCache.set(candidate.id, res.data);
+              renderIntelligencePanel(panel, candidate, res.data);
             }
-          },
-          (res) => {
-            if (chrome.runtime.lastError || !res?.ok) {
-              panel.innerHTML = `<div class="shop-meta" style="color:#b91c1c;">${escapeHtml(res?.error || "Gagal memuat detail produk.")}</div>`;
-              return;
-            }
-            loadedIntelCache.set(candidate.id, res.data);
-            renderIntelligencePanel(panel, candidate, res.data);
-          }
-        );
+          );
+        } catch (err) {
+          intelInFlight.delete(candidate.id);
+          intelFailedGuard.add(candidate.id);
+          btn.disabled = false;
+          panel.innerHTML = `<div class="shop-meta" style="color:#b91c1c;">${escapeHtml(err?.message || "Gagal memuat detail produk.")}</div>`;
+        }
       });
     });
   }

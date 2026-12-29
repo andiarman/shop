@@ -77,7 +77,9 @@ export function mapSearchV5Products(products) {
       const hasVoucher = /\b(cashback|voucher|kupon|hemat)\b/i.test(labelTextAll);
       const hasWholesaleLabel = /\bgrosir\b/i.test(labelTextAll);
 
-      const soldLabel = labels.find((l) => l.position === "ri_product_credibility" || /terjual/i.test(l.title || ""));
+      const soldLabel = labels.find(
+        (l) => l.position === "ri_product_credibility" || l.position === "integrity" || /terjual/i.test(l.title || "")
+      );
       const soldText = String(soldLabel?.title || "").trim();
 
       let shopTierLabel = "Regular";
@@ -253,7 +255,9 @@ export function parsePdpHtmlCache(html) {
 
   const rawWeight = Number(basic?.weight || 0);
   const weightUnit = String(basic?.weightUnit || "GR").toLowerCase();
-  const weightGrams = weightUnit.includes("kg") ? Math.round(rawWeight * 1000) : Math.round(rawWeight);
+  const weightGrams = (weightUnit.includes("kg") || weightUnit.includes("kilo"))
+    ? Math.round(rawWeight * 1000)
+    : Math.round(rawWeight);
 
   return {
     productId: String(basic?.productID || ""),
