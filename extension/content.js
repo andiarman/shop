@@ -1110,137 +1110,97 @@
     }
   }
 
+  function parsePdpHtmlCache(html) {
+    const m = String(html || "").match(/window\.__cache\s*=\s*(\{.*?\});\s*(?:window\.|<\/script>)/s);
+    if (!m) return null;
+    let cache;
+    try {
+      cache = JSON.parse(m[1]);
+    } catch {
+      return null;
+    }
+
+    let basic = null;
+    let txStats = {};
+    const variants = [];
+    const wholesale = [];
+    let isPreOrder = false;
+    let hasVoucher = false;
+    let activeStock = null;
+
+    for (const [k, v] of Object.entries(cache)) {
+      if (!v || typeof v !== "object") continue;
+      if (/^pdpBasicInfo\d+$/.test(k)) {
+        basic = v;
+        isPreOrder = Boolean(v.isPreOrder);
+      } else if (k.endsWith(".txStats")) {
+        txStats = v;
+      } else if (Array.isArray(v.wholesale)) {
+        for (const w of v.wholesale) {
+          const minQty = Number(w.minQty || 0);
+          const wPrice = parseIdrPrice(w.price);
+          if (minQty >= 2 && wPrice > 0) wholesale.push({ minQty, price: wPrice });
+        }
+      } else if (v.productID && (v.price !== undefined || v.priceFmt) && v.optionName) {
+        const optArr = Array.isArray(v.optionName?.json)
+          ? v.optionName.json
+          : (Array.isArray(v.optionName) ? v.optionName : []);
+        const optLabel = optArr.length > 0 ? optArr.join(" / ") : String(v.productName || "Varian");
+        const stockNum = Number(v.stock?.stock ?? v.stock ?? 1);
+        if (activeStock === null && stockNum > 0) activeStock = stockNum;
+        variants.push({
+          name: optLabel,
+          price: parseIdrPrice(v.price || v.priceFmt),
+          stock: stockNum,
+          isAvailable: stockNum > 0
+        });
+      } else if (k.toLowerCase().includes("voucher") || k.toLowerCase().includes("promo")) {
+        hasVoucher = true;
+      }
+    }
+
+    const rawWeight = Number(basic?.weight || 0);
+    const weightUnit = String(basic?.weightUnit || "GR").toLowerCase();
+    const weightGrams = weightUnit.includes("kg") ? Math.round(rawWeight * 1000) : Math.round(rawWeight);
+
+    return {
+      productId: String(basic?.productID || ""),
+      weightGrams,
+      isPreOrder,
+      preorderDuration: isPreOrder ? "Pre-Order" : "",
+      stock: activeStock,
+      shopLastOnline: "Aktif",
+      shopProcessingTime: "-",
+      wholesale,
+      hasVoucher,
+      txStats: {
+        countSold: Number(txStats.countSold || 0),
+        itemSoldFmt: String(txStats.itemSoldFmt || ""),
+        transactionSuccess: Number(txStats.transactionSuccess || 0),
+        transactionReject: Number(txStats.transactionReject || 0)
+      },
+      variants
+    };
+  }
+
   async function fetchDetailAndReviewsFromPage(candidate) {
     let detail = null;
     let reviews = null;
 
-    // Passive State Reading: never fire PDPGetLayoutQuery for the currently open PDP URL
+    // Passive State Reading: never fetch PDP HTML for the currently open PDP URL
     const isSameOpenPage = normalizeUrlPath(candidate.url) === normalizeUrlPath(window.location.href);
 
     try {
-      const parsed = new URL(candidate.url);
-      const segs = parsed.pathname.split("/").filter(Boolean);
-      if (!isSameOpenPage && segs.length >= 2) {
-        const pdpQuery = `
-          query PDPGetLayoutQuery($shopDomain: String, $productKey: String, $layoutID: String, $apiVersion: Float) {
-            pdpGetLayout(shopDomain: $shopDomain, productKey: $productKey, layoutID: $layoutID, apiVersion: $apiVersion) {
-              basicInfo {
-                id: productID
-                shopName
-                weight
-                weightUnit
-                isPreOrder
-                txStats { countSold itemSoldFmt transactionSuccess transactionReject }
-              }
-              components {
-                name
-                type
-                data {
-                  ... on ProductDetail { content { title subtitle } }
-                  ... on ProductVariant {
-                    variants {
-                      name
-                      option { name productID price stock { stock } }
-                    }
-                    children {
-                      productID productName price stock { stock } optionName
-                    }
-                  }
-                  ... on ProductWholesale { wholesale { minQty price } }
-                }
-              }
-            }
+      if (!isSameOpenPage && candidate.url) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        try {
+          const res = await fetch(candidate.url, { method: "GET", credentials: "omit", signal: controller.signal });
+          if (res.ok) {
+            detail = parsePdpHtmlCache(await res.text());
           }
-        `;
-        const pdpRoot = await fetchGqlFromPage("PDPGetLayoutQuery", [
-          {
-            operationName: "PDPGetLayoutQuery",
-            variables: { shopDomain: segs[0], productKey: segs[1], layoutID: "", apiVersion: 1 },
-            query: pdpQuery
-          }
-        ]);
-        const layout = pdpRoot?.data?.pdpGetLayout;
-        if (layout) {
-          const basic = layout.basicInfo || {};
-          const rawWeight = Number(basic.weight || 0);
-          const weightUnit = String(basic.weightUnit || "GR").toLowerCase();
-          const weightGrams = weightUnit.includes("kg") ? Math.round(rawWeight * 1000) : Math.round(rawWeight);
-
-          const variants = [];
-          const wholesale = [];
-          let isPreOrder = Boolean(basic.isPreOrder);
-          let preorderDuration = "";
-          let shopLastOnline = "";
-          let shopProcessingTime = "";
-          let hasVoucher = false;
-          let activeStock = null;
-
-          for (const comp of layout.components || []) {
-            const cname = String(comp.name || comp.type || "").toLowerCase();
-            if (cname.includes("voucher") || cname.includes("promo")) hasVoucher = true;
-
-            for (const d of comp.data || []) {
-              if (Array.isArray(d.wholesale)) {
-                for (const w of d.wholesale) {
-                  const minQty = Number(w.minQty || 0);
-                  const wPrice = parseIdrPrice(w.price);
-                  if (minQty >= 2 && wPrice > 0) wholesale.push({ minQty, price: wPrice });
-                }
-              }
-              if (Array.isArray(d.content)) {
-                for (const row of d.content) {
-                  const t = String(row.title || "").toLowerCase();
-                  const sub = String(row.subtitle || "").trim();
-                  if (t.includes("pre-order") || t.includes("preorder")) {
-                    isPreOrder = true;
-                    preorderDuration = sub || "Pre-Order";
-                  } else if (t.includes("online")) {
-                    shopLastOnline = sub;
-                  } else if (t.includes("proses") || t.includes("pesanan")) {
-                    shopProcessingTime = sub;
-                  }
-                }
-              }
-              if (Array.isArray(d.children) && d.children.length > 0) {
-                for (const c of d.children) {
-                  const stockNum = Number(c.stock?.stock ?? 0);
-                  if (activeStock === null && stockNum > 0) activeStock = stockNum;
-                  variants.push({
-                    name: Array.isArray(c.optionName) ? c.optionName.join(" / ") : String(c.productName || "Varian"),
-                    price: parseIdrPrice(c.price),
-                    stock: stockNum,
-                    isAvailable: stockNum > 0
-                  });
-                }
-              } else if (Array.isArray(d.variants)) {
-                for (const vg of d.variants) {
-                  for (const opt of vg.option || []) {
-                    const stockNum = Number(opt.stock?.stock ?? 0);
-                    if (activeStock === null && stockNum > 0) activeStock = stockNum;
-                    variants.push({
-                      name: String(opt.name || vg.name || "Varian"),
-                      price: parseIdrPrice(opt.price),
-                      stock: stockNum,
-                      isAvailable: stockNum > 0
-                    });
-                  }
-                }
-              }
-            }
-          }
-          detail = {
-            productId: String(basic.id || ""),
-            weightGrams,
-            isPreOrder,
-            preorderDuration: isPreOrder ? (preorderDuration || "Pre-Order") : "",
-            stock: activeStock,
-            shopLastOnline: shopLastOnline || "Aktif",
-            shopProcessingTime: shopProcessingTime || "-",
-            wholesale,
-            hasVoucher,
-            txStats: basic.txStats || {},
-            variants
-          };
+        } finally {
+          clearTimeout(timer);
         }
       } else if (isSameOpenPage) {
         detail = {
@@ -1258,57 +1218,67 @@
         };
       }
     } catch {
-      // Fallback handled by background.js
+      // Fallback safely
     }
 
     const pid = String(candidate.product_id || detail?.productId || candidate.id || "").replace(/^tokped_/, "");
     if (pid) {
       const ratingQ = `
-        query ProductRevGetProductRatingAndTopics($productID: String!) {
+        query productRatingAndTopics($productID: String!) {
           productrevGetProductRatingAndTopics(productID: $productID) {
-            ratingScore totalRatingCount ratingDistribution { rate count }
+            rating {
+              ratingScore
+              totalRating
+              detail { rate totalReviews }
+            }
           }
         }
       `;
       const revQ = `
-        query ProductRevGetProductReviewList($productID: String!, $page: Int!, $limit: Int!, $sortBy: String, $filterBy: String) {
+        query productReviewList($productID: String!, $page: Int!, $limit: Int!, $sortBy: String!, $filterBy: String!) {
           productrevGetProductReviewList(productID: $productID, page: $page, limit: $limit, sortBy: $sortBy, filterBy: $filterBy) {
-            list { id message rating creationTime variantName user { name } }
+            list {
+              feedbackID
+              message
+              productRating
+              variantName
+              user { fullName }
+            }
           }
         }
       `;
 
       const [rRes, negRes, posRes] = await Promise.all([
         fetchGqlFromPage("productRatingAndTopics", [
-          { operationName: "ProductRevGetProductRatingAndTopics", variables: { productID: pid }, query: ratingQ }
+          { operationName: "productRatingAndTopics", variables: { productID: pid }, query: ratingQ }
         ]),
         fetchGqlFromPage("productReviewList", [
-          { operationName: "ProductRevGetProductReviewList", variables: { productID: pid, page: 1, limit: 3, sortBy: "create_time_desc", filterBy: "rating=2,1" }, query: revQ }
+          { operationName: "productReviewList", variables: { productID: pid, page: 1, limit: 3, sortBy: "create_time_desc", filterBy: "rating=2,1" }, query: revQ }
         ]),
         fetchGqlFromPage("productReviewList", [
-          { operationName: "ProductRevGetProductReviewList", variables: { productID: pid, page: 1, limit: 2, sortBy: "create_time_desc", filterBy: "rating=5" }, query: revQ }
+          { operationName: "productReviewList", variables: { productID: pid, page: 1, limit: 2, sortBy: "create_time_desc", filterBy: "rating=5" }, query: revQ }
         ])
       ]);
 
-      const rData = rRes?.data?.productrevGetProductRatingAndTopics;
+      const rData = rRes?.data?.productrevGetProductRatingAndTopics?.rating;
       const distribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
-      for (const d of rData?.ratingDistribution || []) {
+      for (const d of rData?.detail || []) {
         const rate = Number(d.rate);
-        if (rate >= 1 && rate <= 5) distribution[rate] = Number(d.count || 0);
+        if (rate >= 1 && rate <= 5) distribution[rate] = Number(d.totalReviews || 0);
       }
       const mapList = (root) =>
         (root?.data?.productrevGetProductReviewList?.list || []).map((r) => ({
-          id: String(r.id || ""),
-          rating: Number(r.rating || 0),
+          id: String(r.feedbackID || ""),
+          rating: Number(r.productRating || 0),
           message: String(r.message || "").trim(),
           variantName: String(r.variantName || "").trim(),
-          userName: String(r.user?.name || "Pembeli").trim()
+          userName: String(r.user?.fullName || "Pembeli").trim()
         }));
 
-      if (rData || negRes || posRes) {
+      if (rData || negRes?.data || posRes?.data) {
         reviews = {
           ratingScore: parseFloat(rData?.ratingScore || "0") || 0,
-          totalReviews: Number(rData?.totalRatingCount || 0),
+          totalReviews: Number(rData?.totalRating || 0),
           distribution,
           negativeReviews: mapList(negRes),
           positiveReviews: mapList(posRes)
@@ -1630,7 +1600,12 @@
         chrome.runtime.sendMessage(
           {
             type: "GET_PRODUCT_INTELLIGENCE",
-            payload: { candidate, preFetchedDetail: detail, preFetchedReviews: reviews }
+            payload: {
+              candidate,
+              preFetchedDetail: detail,
+              preFetchedReviews: reviews,
+              attemptedPageFetch: true
+            }
           },
           (res) => {
             if (chrome.runtime.lastError || !res?.ok) {

@@ -195,197 +195,75 @@ export async function searchTokopedia(query) {
 }
 
 /**
- * On-demand PDP Layout & Hidden Intelligence fetcher (credentials: omit).
- * Extracts variants, stock, weight, preorder, wholesale, vouchers, shopLastOnline, shopProcessingTime.
+ * Parse Tokopedia PDP SSR HTML window.__cache for variants, weight, preorder, and txStats.
  */
-export async function fetchTokopediaProductDetail(productUrl) {
-  const parsed = new URL(productUrl);
-  const segments = parsed.pathname.split("/").filter(Boolean);
-  if (segments.length < 2) {
-    throw new Error("URL produk Tokopedia tidak valid");
-  }
-  const [shopDomain, productKey] = segments;
+export function parsePdpHtmlCache(html) {
+  const m = String(html || "").match(/window\.__cache\s*=\s*(\{.*?\});\s*(?:window\.|<\/script>)/s);
+  if (!m) return null;
 
-  const gqlQuery = `
-    query PDPGetLayoutQuery($shopDomain: String, $productKey: String, $layoutID: String, $apiVersion: Float) {
-      pdpGetLayout(shopDomain: $shopDomain, productKey: $productKey, layoutID: $layoutID, apiVersion: $apiVersion) {
-        name
-        basicInfo {
-          id: productID
-          shopID
-          shopName
-          weight
-          weightUnit
-          isPreOrder
-          txStats {
-            countSold
-            itemSoldFmt
-            transactionSuccess
-            transactionReject
-          }
-        }
-        components {
-          name
-          type
-          data {
-            ... on ProductDetail {
-              content {
-                title
-                subtitle
-              }
-            }
-            ... on ProductVariant {
-              variants {
-                name
-                option {
-                  name
-                  productID
-                  price
-                  stock {
-                    stock
-                  }
-                }
-              }
-              children {
-                productID
-                productName
-                price
-                stock {
-                  stock
-                }
-                optionName
-              }
-            }
-            ... on ProductWholesale {
-              wholesale {
-                minQty
-                price
-              }
-            }
-          }
-        }
-      }
-    }
-  `;
-
-  const root = await fetchGql("PDPGetLayoutQuery", [
-    {
-      operationName: "PDPGetLayoutQuery",
-      variables: { shopDomain, productKey, layoutID: "", apiVersion: 1 },
-      query: gqlQuery
-    }
-  ]);
-
-  const layout = root?.data?.pdpGetLayout;
-  if (!layout) {
-    return {
-      productId: "",
-      txStats: {},
-      variants: [],
-      wholesale: [],
-      weightGrams: 0,
-      isPreOrder: false,
-      preorderDuration: "",
-      stock: null,
-      shopLastOnline: "",
-      shopProcessingTime: "",
-      hasVoucher: false
-    };
+  let cache;
+  try {
+    cache = JSON.parse(m[1]);
+  } catch {
+    return null;
   }
 
-  const basic = layout.basicInfo || {};
-  const txStats = basic.txStats || {};
-  const rawWeight = Number(basic.weight || 0);
-  const weightUnit = String(basic.weightUnit || "GR").toLowerCase();
-  const weightGrams = weightUnit.includes("kg") ? Math.round(rawWeight * 1000) : Math.round(rawWeight);
-
+  let basic = null;
+  let txStats = {};
   const variants = [];
   const wholesale = [];
-  let isPreOrder = Boolean(basic.isPreOrder);
+  let isPreOrder = false;
   let preorderDuration = "";
-  let shopLastOnline = "";
-  let shopProcessingTime = "";
+  let shopLastOnline = "Aktif";
+  let shopProcessingTime = "-";
   let hasVoucher = false;
   let activeStock = null;
 
-  const components = Array.isArray(layout.components) ? layout.components : [];
-  for (const comp of components) {
-    const compName = String(comp.name || comp.type || "").toLowerCase();
-    const dataArr = Array.isArray(comp.data) ? comp.data : [];
-
-    if (compName.includes("voucher") || compName.includes("promo")) {
+  for (const [k, v] of Object.entries(cache)) {
+    if (!v || typeof v !== "object") continue;
+    if (/^pdpBasicInfo\d+$/.test(k)) {
+      basic = v;
+      isPreOrder = Boolean(v.isPreOrder);
+    } else if (k.endsWith(".txStats")) {
+      txStats = v;
+    } else if (Array.isArray(v.wholesale)) {
+      for (const w of v.wholesale) {
+        const minQty = Number(w.minQty || 0);
+        const wPrice = parseIdr(w.price);
+        if (minQty >= 2 && wPrice > 0) wholesale.push({ minQty, price: wPrice });
+      }
+    } else if (v.productID && (v.price !== undefined || v.priceFmt) && v.optionName) {
+      const optArr = Array.isArray(v.optionName?.json)
+        ? v.optionName.json
+        : (Array.isArray(v.optionName) ? v.optionName : []);
+      const optLabel = optArr.length > 0 ? optArr.join(" / ") : String(v.productName || "Varian");
+      const stockNum = Number(v.stock?.stock ?? v.stock ?? 1);
+      if (activeStock === null && stockNum > 0) activeStock = stockNum;
+      variants.push({
+        productId: String(v.productID || ""),
+        name: optLabel,
+        price: parseIdr(v.price || v.priceFmt),
+        stock: stockNum,
+        isAvailable: stockNum > 0
+      });
+    } else if (k.toLowerCase().includes("voucher") || k.toLowerCase().includes("promo")) {
       hasVoucher = true;
-    }
-
-    for (const d of dataArr) {
-      if (Array.isArray(d.wholesale)) {
-        for (const w of d.wholesale) {
-          const minQty = Number(w.minQty || 0);
-          const price = parseIdr(w.price);
-          if (minQty >= 2 && price > 0) {
-            wholesale.push({ minQty, price });
-          }
-        }
-      }
-
-      if (Array.isArray(d.content)) {
-        for (const row of d.content) {
-          const t = String(row.title || "").toLowerCase();
-          const sub = String(row.subtitle || "").trim();
-          if (t.includes("pre-order") || t.includes("preorder")) {
-            isPreOrder = true;
-            preorderDuration = sub || "Pre-Order";
-          } else if (t.includes("online")) {
-            shopLastOnline = sub;
-          } else if (t.includes("proses") || t.includes("pesanan")) {
-            shopProcessingTime = sub;
-          }
-        }
-      }
-
-      if (Array.isArray(d.children) && d.children.length > 0) {
-        for (const child of d.children) {
-          const stockNum = Number(child.stock?.stock ?? 0);
-          if (activeStock === null && stockNum > 0) activeStock = stockNum;
-          const optLabel = Array.isArray(child.optionName)
-            ? child.optionName.join(" / ")
-            : String(child.productName || "Varian");
-          variants.push({
-            productId: String(child.productID || ""),
-            name: optLabel,
-            price: parseIdr(child.price),
-            stock: stockNum,
-            isAvailable: stockNum > 0
-          });
-        }
-      } else if (Array.isArray(d.variants)) {
-        for (const vGroup of d.variants) {
-          const opts = Array.isArray(vGroup.option) ? vGroup.option : [];
-          for (const opt of opts) {
-            const stockNum = Number(opt.stock?.stock ?? 0);
-            if (activeStock === null && stockNum > 0) activeStock = stockNum;
-            variants.push({
-              productId: String(opt.productID || ""),
-              name: String(opt.name || vGroup.name || "Varian"),
-              price: parseIdr(opt.price),
-              stock: stockNum,
-              isAvailable: stockNum > 0
-            });
-          }
-        }
-      }
     }
   }
 
+  const rawWeight = Number(basic?.weight || 0);
+  const weightUnit = String(basic?.weightUnit || "GR").toLowerCase();
+  const weightGrams = weightUnit.includes("kg") ? Math.round(rawWeight * 1000) : Math.round(rawWeight);
+
   return {
-    productId: String(basic.id || ""),
-    shopName: String(basic.shopName || ""),
+    productId: String(basic?.productID || ""),
+    shopName: String(basic?.shopName || ""),
     weightGrams,
     isPreOrder,
     preorderDuration: isPreOrder ? (preorderDuration || "Pre-Order") : "",
     stock: activeStock,
-    shopLastOnline: shopLastOnline || "Aktif",
-    shopProcessingTime: shopProcessingTime || "-",
+    shopLastOnline,
+    shopProcessingTime,
     wholesale,
     hasVoucher,
     txStats: {
@@ -399,7 +277,46 @@ export async function fetchTokopediaProductDetail(productUrl) {
 }
 
 /**
- * On-demand Product Reviews & Rating Distribution (credentials: omit).
+ * On-demand PDP Layout & Hidden Intelligence fetcher via SSR HTML __cache (credentials: omit).
+ */
+export async function fetchTokopediaProductDetail(productUrl) {
+  const controller = new AbortController();
+  const timerId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(productUrl, {
+      method: "GET",
+      credentials: "omit",
+      signal: controller.signal
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const html = await res.text();
+    const parsed = parsePdpHtmlCache(html);
+    if (parsed) return parsed;
+  } catch (err) {
+    if (err && err.name === "AbortError") throw new Error("Timeout (8s)");
+  } finally {
+    clearTimeout(timerId);
+  }
+
+  return {
+    productId: "",
+    txStats: {},
+    variants: [],
+    wholesale: [],
+    weightGrams: 0,
+    isPreOrder: false,
+    preorderDuration: "",
+    stock: null,
+    shopLastOnline: "Aktif",
+    shopProcessingTime: "-",
+    hasVoucher: false
+  };
+}
+
+/**
+ * On-demand Product Reviews & Rating Distribution (verified 2026 schemas, credentials: omit).
  */
 export async function fetchTokopediaReviews(productId) {
   const pid = String(productId || "").replace(/^tokped_/, "");
@@ -408,29 +325,30 @@ export async function fetchTokopediaReviews(productId) {
   }
 
   const ratingQuery = `
-    query ProductRevGetProductRatingAndTopics($productID: String!) {
+    query productRatingAndTopics($productID: String!) {
       productrevGetProductRatingAndTopics(productID: $productID) {
-        ratingScore
-        totalRatingCount
-        ratingDistribution {
-          rate
-          count
+        rating {
+          ratingScore
+          totalRating
+          detail {
+            rate
+            totalReviews
+          }
         }
       }
     }
   `;
 
   const reviewListQuery = `
-    query ProductRevGetProductReviewList($productID: String!, $page: Int!, $limit: Int!, $sortBy: String, $filterBy: String) {
+    query productReviewList($productID: String!, $page: Int!, $limit: Int!, $sortBy: String!, $filterBy: String!) {
       productrevGetProductReviewList(productID: $productID, page: $page, limit: $limit, sortBy: $sortBy, filterBy: $filterBy) {
         list {
-          id
+          feedbackID
           message
-          rating
-          creationTime
+          productRating
           variantName
           user {
-            name
+            fullName
           }
         }
       }
@@ -440,21 +358,21 @@ export async function fetchTokopediaReviews(productId) {
   const [ratingRes, negRes, posRes] = await Promise.allSettled([
     fetchGql("productRatingAndTopics", [
       {
-        operationName: "ProductRevGetProductRatingAndTopics",
+        operationName: "productRatingAndTopics",
         variables: { productID: pid },
         query: ratingQuery
       }
     ]),
     fetchGql("productReviewList", [
       {
-        operationName: "ProductRevGetProductReviewList",
+        operationName: "productReviewList",
         variables: { productID: pid, page: 1, limit: 3, sortBy: "create_time_desc", filterBy: "rating=2,1" },
         query: reviewListQuery
       }
     ]),
     fetchGql("productReviewList", [
       {
-        operationName: "ProductRevGetProductReviewList",
+        operationName: "productReviewList",
         variables: { productID: pid, page: 1, limit: 2, sortBy: "create_time_desc", filterBy: "rating=5" },
         query: reviewListQuery
       }
@@ -462,14 +380,14 @@ export async function fetchTokopediaReviews(productId) {
   ]);
 
   const ratingData = ratingRes.status === "fulfilled"
-    ? ratingRes.value?.data?.productrevGetProductRatingAndTopics
+    ? ratingRes.value?.data?.productrevGetProductRatingAndTopics?.rating
     : null;
 
   const distribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
-  if (Array.isArray(ratingData?.ratingDistribution)) {
-    for (const d of ratingData.ratingDistribution) {
+  if (Array.isArray(ratingData?.detail)) {
+    for (const d of ratingData.detail) {
       const rate = Number(d.rate);
-      if (rate >= 1 && rate <= 5) distribution[rate] = Number(d.count || 0);
+      if (rate >= 1 && rate <= 5) distribution[rate] = Number(d.totalReviews || 0);
     }
   }
 
@@ -478,18 +396,17 @@ export async function fetchTokopediaReviews(productId) {
     const list = res.value?.data?.productrevGetProductReviewList?.list;
     if (!Array.isArray(list)) return [];
     return list.map((r) => ({
-      id: String(r.id || ""),
-      rating: Number(r.rating || 0),
+      id: String(r.feedbackID || ""),
+      rating: Number(r.productRating || 0),
       message: String(r.message || "").trim(),
       variantName: String(r.variantName || "").trim(),
-      userName: String(r.user?.name || "Pembeli").trim(),
-      creationTime: String(r.creationTime || "")
+      userName: String(r.user?.fullName || "Pembeli").trim()
     }));
   };
 
   return {
     ratingScore: parseFloat(ratingData?.ratingScore || "0") || 0,
-    totalReviews: Number(ratingData?.totalRatingCount || 0),
+    totalReviews: Number(ratingData?.totalRating || 0),
     distribution,
     negativeReviews: mapReviewList(negRes),
     positiveReviews: mapReviewList(posRes)

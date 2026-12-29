@@ -682,7 +682,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
-async function handleGetProductIntelligence({ candidate, preFetchedDetail, preFetchedReviews }) {
+async function handleGetProductIntelligence({ candidate, preFetchedDetail, preFetchedReviews, attemptedPageFetch }) {
   const backoff = await getHardBackoffStatus("tokopedia");
   if (backoff.active) {
     return {
@@ -707,12 +707,14 @@ async function handleGetProductIntelligence({ candidate, preFetchedDetail, preFe
     let detail = preFetchedDetail;
     let reviews = preFetchedReviews;
 
-    if (!detail && candidate?.url) {
-      detail = await fetchTokopediaProductDetail(candidate.url);
-    }
-    const targetPid = pid || detail?.productId || "";
-    if (!reviews && targetPid) {
-      reviews = await fetchTokopediaReviews(targetPid);
+    if (!attemptedPageFetch) {
+      if (!detail && candidate?.url) {
+        detail = await fetchTokopediaProductDetail(candidate.url);
+      }
+      const targetPid = pid || detail?.productId || "";
+      if (!reviews && targetPid) {
+        reviews = await fetchTokopediaReviews(targetPid);
+      }
     }
 
     const trust = analyzeProductTrust(candidate, detail || {}, reviews || {});
