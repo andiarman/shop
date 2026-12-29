@@ -11,7 +11,7 @@
       padding: 0;
     }
     body {
-      width: 340px;
+      width: 360px;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background: #f9fafb;
       color: #111827;
@@ -46,6 +46,11 @@
       display: flex;
       flex-direction: column;
       gap: 8px;
+    }
+    .card-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: #1f2937;
     }
     label {
       font-size: 12px;
@@ -95,6 +100,9 @@
       color: #047857;
       font-weight: 500;
     }
+    .status.error {
+      color: #dc2626;
+    }
     .update-banner {
       display: none;
       background: #fef2f2;
@@ -105,6 +113,7 @@
       font-size: 12px;
       gap: 6px;
       flex-direction: column;
+      margin-bottom: 10px;
     }
     .update-banner.visible {
       display: flex;
@@ -123,6 +132,48 @@
       display: flex;
       gap: 6px;
     }
+    .watchlist-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 160px;
+      overflow-y: auto;
+    }
+    .watch-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 8px;
+      background: #f9fafb;
+      border: 1px solid #e5e7eb;
+      border-radius: 7px;
+      font-size: 11px;
+    }
+    .watch-info {
+      flex: 1;
+      min-width: 0;
+    }
+    .watch-title {
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .watch-meta {
+      color: #6b7280;
+      font-size: 10px;
+    }
+    .watch-del {
+      background: #fee2e2;
+      color: #991b1b;
+      border: none;
+      border-radius: 5px;
+      padding: 3px 7px;
+      font-size: 10px;
+      font-weight: 600;
+      cursor: pointer;
+    }
   </style>
 </head>
 <body>
@@ -139,18 +190,29 @@
   <div class="card">
     <div>
       <label for="backend-url">Backend API URL</label>
-      <input type="url" id="backend-url" placeholder="https://cekharga-api.fly.dev" />
+      <input type="url" id="backend-url" placeholder="https://cekharga-id-api.fly.dev" />
     </div>
     <div>
       <label for="api-key">X-API-Key</label>
       <input type="password" id="api-key" placeholder="Masukkan API Key rahasia Anda" />
     </div>
     <div>
+      <label for="user-location">Kota / Provinsi Tujuan (Cek Ongkir)</label>
+      <input type="text" id="user-location" placeholder="Contoh: Palu, Sulawesi Tengah atau Jakarta" />
+    </div>
+    <div>
       <label for="github-repo">GitHub Repo (Update Checker)</label>
-      <input type="text" id="github-repo" placeholder="owner/cekharga-id" />
+      <input type="text" id="github-repo" placeholder="andiarman/shop" />
     </div>
     <button class="btn btn-primary" id="save-btn">Simpan Pengaturan</button>
     <div class="status" id="save-status"></div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Daftar Pantauan Turun Harga</div>
+    <div class="watchlist-list" id="watchlist-list">
+      <div class="watch-meta">Memuat daftar pantauan...</div>
+    </div>
   </div>
 
   <div class="card">

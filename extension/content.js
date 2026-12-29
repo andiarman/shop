@@ -1,5 +1,5 @@
 // CekHarga ID — Content Script (content.js)
-// Remote selectors, active variant price, URL-diff observer, Shadow DOM UX polish
+// Fase 6: Price history badge, watchlist inline form, SWR indicator, location/official filters, 1-click copy
 
 (() => {
   const HOST_ID = "cekharga-id-shadow-host";
@@ -23,22 +23,66 @@
     }
   };
 
+  // Indonesian city/province -> island mapping for client-side shipping proximity badge
+  const REGION_ISLAND_MAP = [
+    {
+      island: "jawa",
+      keywords: [
+        "jakarta", "jabodetabek", "bogor", "depok", "tangerang", "bekasi",
+        "bandung", "cimahi", "cirebon", "tasikmalaya", "garut", "sukabumi",
+        "semarang", "solo", "surakarta", "yogyakarta", "jogja", "magelang",
+        "surabaya", "sidoarjo", "malang", "kediri", "gresik", "banten", "serang",
+        "jawa barat", "jawa tengah", "jawa timur"
+      ]
+    },
+    {
+      island: "sumatra",
+      keywords: [
+        "medan", "aceh", "padang", "pekanbaru", "palembang", "lampung",
+        "batam", "jambi", "bengkulu", "pangkal pinang", "riau", "sumatera"
+      ]
+    },
+    {
+      island: "kalimantan",
+      keywords: [
+        "balikpapan", "samarinda", "banjarmasin", "pontianak", "palangkaraya",
+        "tarakan", "kalimantan"
+      ]
+    },
+    {
+      island: "sulawesi",
+      keywords: [
+        "makassar", "palu", "manado", "kendari", "gorontalo", "mamuju",
+        "sulawesi", "sulteng", "sulsel", "sulut"
+      ]
+    },
+    {
+      island: "bali_nustra",
+      keywords: ["denpasar", "bali", "mataram", "lombok", "kupang", "ntb", "ntt"]
+    },
+    {
+      island: "maluku_papua",
+      keywords: ["ambon", "ternate", "jayapura", "sorong", "manokwari", "maluku", "papua"]
+    }
+  ];
+
   let activeSelectors = DEFAULT_SELECTORS;
+  let userLocation = "";
   let lastProcessedUrl = "";
   let slowTimerId = null;
   let debounceTimerId = null;
   let currentSortMode = "cheapest"; // "cheapest" | "best_match"
+  let officialOnly = false;
   let lastApiResponse = null;
   let lastFromSessionCache = false;
+  let currentDisplayedResults = [];
   let currentWidgetState = {
     marketplace: null,
     cleanedTitle: "",
-    currentPrice: 0
+    currentPrice: 0,
+    url: ""
   };
 
-  /**
-   * Load remote selectors from background.js (24h cached in chrome.storage.local).
-   */
   function loadRemoteSelectors() {
     return new Promise((resolve) => {
       try {
@@ -56,9 +100,46 @@
     });
   }
 
-  /**
-   * Query the first non-empty text element from an array of CSS selectors.
-   */
+  async function loadUserLocation() {
+    try {
+      const stored = await chrome.storage.sync.get({ userLocation: "" });
+      userLocation = String(stored.userLocation || "").trim();
+    } catch {
+      userLocation = "";
+    }
+  }
+
+  function detectIsland(locationStr) {
+    const low = String(locationStr || "").toLowerCase();
+    if (!low) return null;
+    for (const group of REGION_ISLAND_MAP) {
+      if (group.keywords.some((kw) => low.includes(kw))) {
+        return group.island;
+      }
+    }
+    return null;
+  }
+
+  function getLocationBadge(shopLocation) {
+    if (!userLocation || !shopLocation) return "";
+    const userTokens = userLocation
+      .toLowerCase()
+      .split(/[,.\s]+/)
+      .filter((t) => t.length >= 3);
+    const shopLow = shopLocation.toLowerCase();
+
+    if (userTokens.some((tok) => shopLow.includes(tok))) {
+      return `<span class="loc-badge loc-local">Lokal</span>`;
+    }
+
+    const userIsland = detectIsland(userLocation);
+    const shopIsland = detectIsland(shopLocation);
+    if (userIsland && shopIsland && userIsland === shopIsland) {
+      return `<span class="loc-badge loc-island">Satu Pulau</span>`;
+    }
+    return "";
+  }
+
   function queryFirstText(selectors) {
     if (!Array.isArray(selectors)) return "";
     for (const sel of selectors) {
@@ -67,15 +148,12 @@
         const txt = el?.textContent?.trim();
         if (txt) return txt;
       } catch {
-        // Ignore invalid selector from remote config
+        // Ignore invalid selector
       }
     }
     return "";
   }
 
-  /**
-   * Detect current marketplace from hostname.
-   */
   function detectMarketplace(hostname) {
     const host = hostname.toLowerCase();
     if (host.endsWith("tokopedia.com")) return "tokopedia";
@@ -84,9 +162,6 @@
     return null;
   }
 
-  /**
-   * Strict PDP-only URL filter so widget never appears on Home, Search, Cart, or Checkout.
-   */
   function isProductDetailPage(urlString, marketplace) {
     let url;
     try {
@@ -128,9 +203,6 @@
     return false;
   }
 
-  /**
-   * Clean Indonesian e-commerce spam keywords & brackets from product title.
-   */
   function cleanProductTitle(rawTitle) {
     if (!rawTitle) return "";
 
@@ -152,9 +224,6 @@
     return cleaned;
   }
 
-  /**
-   * Parse IDR price string (e.g. "Rp18.500.000") into integer.
-   */
   function parseIdrPrice(text) {
     if (!text) return 0;
     const digits = String(text).replace(/[^\d]/g, "");
@@ -162,9 +231,6 @@
     return Number.isFinite(value) && value >= 100 ? value : 0;
   }
 
-  /**
-   * Extract product title & active variant price from DOM first, then JSON-LD fallback.
-   */
   function extractProductInfo(marketplace) {
     const mpSelectors = activeSelectors[marketplace] || DEFAULT_SELECTORS[marketplace] || {};
     let rawTitle = queryFirstText(mpSelectors.title);
@@ -218,9 +284,6 @@
     if (existing) existing.remove();
   }
 
-  /**
-   * Create or return Shadow DOM root for isolated rendering.
-   */
   function ensureShadowWidget() {
     let host = document.getElementById(HOST_ID);
     if (host && host.shadowRoot) {
@@ -243,8 +306,8 @@
           box-sizing: border-box;
         }
         .card {
-          width: 356px;
-          max-height: 520px;
+          width: 368px;
+          max-height: 560px;
           background: #ffffff;
           color: #111827;
           border: 1px solid #e5e7eb;
@@ -282,26 +345,37 @@
         .header-actions {
           display: flex;
           align-items: center;
-          gap: 6px;
+          gap: 5px;
         }
         .icon-btn {
           background: rgba(255, 255, 255, 0.18);
           border: none;
           color: #ffffff;
           border-radius: 6px;
-          padding: 3px 8px;
+          padding: 3px 7px;
           font-size: 11px;
           cursor: pointer;
         }
         .icon-btn:hover {
           background: rgba(255, 255, 255, 0.3);
         }
+        .history-strip {
+          display: none;
+          padding: 5px 14px;
+          font-size: 11px;
+          font-weight: 600;
+          border-bottom: 1px solid #e5e7eb;
+        }
+        .history-strip.visible { display: block; }
+        .history-low { background: #ecfdf5; color: #047857; }
+        .history-down { background: #dcfce7; color: #166534; }
+        .history-up { background: #fef2f2; color: #b91c1c; }
         .body {
           padding: 12px 14px;
           overflow-y: auto;
           display: flex;
           flex-direction: column;
-          gap: 10px;
+          gap: 9px;
         }
         .query-box {
           background: #f9fafb;
@@ -334,6 +408,28 @@
           color: #6b7280;
           font-size: 11px;
         }
+        .watch-form {
+          display: none;
+          background: #f0fdf4;
+          border: 1px solid #bbf7d0;
+          border-radius: 8px;
+          padding: 8px 10px;
+          flex-direction: column;
+          gap: 6px;
+        }
+        .watch-form.visible {
+          display: flex;
+        }
+        .watch-label {
+          font-size: 11px;
+          font-weight: 600;
+          color: #166534;
+        }
+        .watch-status {
+          font-size: 11px;
+          color: #047857;
+          font-weight: 600;
+        }
         .quick-mode {
           display: flex;
           flex-direction: column;
@@ -343,6 +439,8 @@
           display: flex;
           justify-content: space-between;
           align-items: center;
+          gap: 6px;
+          flex-wrap: wrap;
         }
         .section-label {
           font-size: 11px;
@@ -350,6 +448,26 @@
           text-transform: uppercase;
           letter-spacing: 0.4px;
           color: #6b7280;
+        }
+        .controls-right {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+        }
+        .chip-toggle {
+          font-size: 10px;
+          font-weight: 600;
+          padding: 3px 7px;
+          border-radius: 6px;
+          border: 1px solid #d1d5db;
+          background: #ffffff;
+          color: #374151;
+          cursor: pointer;
+        }
+        .chip-toggle.active {
+          background: #ecfdf5;
+          border-color: #059669;
+          color: #047857;
         }
         .sort-toggle {
           display: flex;
@@ -425,6 +543,14 @@
           border: 1px solid #fecaca;
           text-align: left;
         }
+        .stale-note {
+          font-size: 10px;
+          color: #b45309;
+          background: #fffbeb;
+          border: 1px solid #fde68a;
+          border-radius: 6px;
+          padding: 4px 8px;
+        }
         .results-list {
           display: flex;
           flex-direction: column;
@@ -498,10 +624,24 @@
           font-size: 10px;
           color: #9ca3af;
         }
+        .shop-row {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          gap: 6px;
+        }
         .shop-meta {
           font-size: 11px;
           color: #6b7280;
         }
+        .loc-badge {
+          font-size: 10px;
+          font-weight: 700;
+          padding: 1px 6px;
+          border-radius: 5px;
+        }
+        .loc-local { background: #dbeafe; color: #1d4ed8; }
+        .loc-island { background: #e0e7ff; color: #4338ca; }
       </style>
       <div class="card" id="card">
         <div class="header" id="header">
@@ -510,11 +650,23 @@
             <span class="shortcut-hint">(Alt+C)</span>
           </div>
           <div class="header-actions">
+            <button class="icon-btn" id="copy-btn" title="Salin ringkasan 3 harga termurah">Salin</button>
+            <button class="icon-btn" id="watch-toggle-btn" title="Pantau turun harga">Pantau</button>
             <button class="icon-btn" id="refresh-btn" title="Muat ulang perbandingan">Refresh</button>
             <button class="icon-btn" id="toggle-btn" title="Perkecil/Perbesar (Alt+C)">_</button>
           </div>
         </div>
+        <div class="history-strip" id="history-strip"></div>
         <div class="body">
+          <div class="watch-form" id="watch-form">
+            <div class="watch-label">Pantau Turun Harga (Cek tiap 6 jam)</div>
+            <div class="query-edit-row">
+              <input class="query-input" id="watch-target-input" type="number" min="100" step="1000" placeholder="Target harga (Rp)" />
+              <button class="btn btn-primary btn-compact" id="watch-save-btn">Simpan</button>
+            </div>
+            <div class="watch-status" id="watch-status"></div>
+          </div>
+
           <div class="query-box">
             <div class="query-edit-row">
               <input class="query-input" id="query-input" type="text" placeholder="Edit kata kunci produk..." />
@@ -534,10 +686,13 @@
           </div>
 
           <div class="section-row">
-            <div class="section-label">Mode Live API</div>
-            <div class="sort-toggle">
-              <button class="sort-btn active" id="sort-cheapest">Termurah</button>
-              <button class="sort-btn" id="sort-best">Paling Cocok</button>
+            <div class="section-label">Live API</div>
+            <div class="controls-right">
+              <button class="chip-toggle" id="official-filter-btn">Official / Mall Saja</button>
+              <div class="sort-toggle">
+                <button class="sort-btn active" id="sort-cheapest">Termurah</button>
+                <button class="sort-btn" id="sort-best">Paling Cocok</button>
+              </div>
             </div>
           </div>
           <div id="live-container">
@@ -550,16 +705,93 @@
     const card = shadow.getElementById("card");
     const toggleBtn = shadow.getElementById("toggle-btn");
     const refreshBtn = shadow.getElementById("refresh-btn");
+    const copyBtn = shadow.getElementById("copy-btn");
+    const watchToggleBtn = shadow.getElementById("watch-toggle-btn");
+    const watchForm = shadow.getElementById("watch-form");
+    const watchTargetInput = shadow.getElementById("watch-target-input");
+    const watchSaveBtn = shadow.getElementById("watch-save-btn");
+    const watchStatus = shadow.getElementById("watch-status");
     const quickAllBtn = shadow.getElementById("quick-all-btn");
     const queryInput = shadow.getElementById("query-input");
     const researchBtn = shadow.getElementById("research-btn");
     const sortCheapestBtn = shadow.getElementById("sort-cheapest");
     const sortBestBtn = shadow.getElementById("sort-best");
+    const officialFilterBtn = shadow.getElementById("official-filter-btn");
 
     toggleBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       card.classList.toggle("collapsed");
       toggleBtn.textContent = card.classList.contains("collapsed") ? "+" : "_";
+    });
+
+    watchToggleBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      watchForm.classList.toggle("visible");
+      if (watchForm.classList.contains("visible") && currentWidgetState.currentPrice > 0) {
+        watchTargetInput.value = String(Math.round(currentWidgetState.currentPrice * 0.9));
+      }
+      watchStatus.textContent = "";
+    });
+
+    watchSaveBtn.addEventListener("click", () => {
+      const targetPrice = parseInt(watchTargetInput.value, 10) || 0;
+      if (targetPrice < 100) {
+        watchStatus.textContent = "Masukkan target harga valid.";
+        return;
+      }
+      chrome.runtime.sendMessage(
+        {
+          type: "ADD_WATCHLIST",
+          payload: {
+            url: currentWidgetState.url,
+            query: currentWidgetState.cleanedTitle,
+            source: currentWidgetState.marketplace,
+            currentPrice: currentWidgetState.currentPrice,
+            targetPrice
+          }
+        },
+        (res) => {
+          if (res?.ok) {
+            watchStatus.textContent = `Dipantau! Notifikasi aktif jika <= ${formatRupiah(targetPrice)}.`;
+          } else {
+            watchStatus.textContent = "Gagal menyimpan ke daftar pantauan.";
+          }
+        }
+      );
+    });
+
+    copyBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (!currentDisplayedResults || currentDisplayedResults.length === 0) {
+        copyBtn.textContent = "Kosong";
+        setTimeout(() => {
+          copyBtn.textContent = "Salin";
+        }, 1500);
+        return;
+      }
+
+      const top3 = currentDisplayedResults.slice(0, 3);
+      const lines = [
+        `Perbandingan Harga: ${currentWidgetState.cleanedTitle}`,
+        `Harga di halaman ini: ${formatRupiah(currentWidgetState.currentPrice)} (${currentWidgetState.marketplace})`,
+        ""
+      ];
+
+      top3.forEach((item, idx) => {
+        const loc = item.shop_location ? ` (${item.shop_location})` : "";
+        lines.push(`${idx + 1}. [${String(item.marketplace).toUpperCase()}] ${formatRupiah(item.price)} - ${item.shop_name}${loc}`);
+        lines.push(`   ${item.url}`);
+      });
+
+      try {
+        await navigator.clipboard.writeText(lines.join("\n"));
+        copyBtn.textContent = "Tersalin!";
+      } catch {
+        copyBtn.textContent = "Gagal";
+      }
+      setTimeout(() => {
+        copyBtn.textContent = "Salin";
+      }, 1800);
     });
 
     const triggerManualSearch = () => {
@@ -606,10 +838,7 @@
       });
     });
 
-    const setSortMode = (mode) => {
-      currentSortMode = mode;
-      sortCheapestBtn.classList.toggle("active", mode === "cheapest");
-      sortBestBtn.classList.toggle("active", mode === "best_match");
+    const rerenderIfReady = () => {
       if (lastApiResponse) {
         renderApiResults(
           shadow.getElementById("live-container"),
@@ -617,6 +846,19 @@
           lastFromSessionCache
         );
       }
+    };
+
+    officialFilterBtn.addEventListener("click", () => {
+      officialOnly = !officialOnly;
+      officialFilterBtn.classList.toggle("active", officialOnly);
+      rerenderIfReady();
+    });
+
+    const setSortMode = (mode) => {
+      currentSortMode = mode;
+      sortCheapestBtn.classList.toggle("active", mode === "cheapest");
+      sortBestBtn.classList.toggle("active", mode === "best_match");
+      rerenderIfReady();
     };
 
     sortCheapestBtn.addEventListener("click", () => setSortMode("cheapest"));
@@ -631,6 +873,44 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  function updatePriceHistoryBadge(shadow) {
+    const strip = shadow.getElementById("history-strip");
+    if (!currentWidgetState.currentPrice || currentWidgetState.currentPrice <= 0) {
+      strip.className = "history-strip";
+      strip.textContent = "";
+      return;
+    }
+
+    chrome.runtime.sendMessage(
+      {
+        type: "RECORD_PRICE_SNAPSHOT",
+        payload: {
+          url: currentWidgetState.url,
+          title: currentWidgetState.cleanedTitle,
+          price: currentWidgetState.currentPrice,
+          marketplace: currentWidgetState.marketplace
+        }
+      },
+      (res) => {
+        if (chrome.runtime.lastError || !res?.ok) return;
+
+        if (res.isLowestRecorded) {
+          strip.className = "history-strip visible history-low";
+          strip.textContent = `Harga terendah tercatat (${res.snapshotCount} kunjungan)`;
+        } else if (res.diffFromLast < 0) {
+          strip.className = "history-strip visible history-down";
+          strip.textContent = `Turun ${formatRupiah(Math.abs(res.diffFromLast))} dari kunjungan terakhir`;
+        } else if (res.diffFromLast > 0) {
+          strip.className = "history-strip visible history-up";
+          strip.textContent = `Naik ${formatRupiah(res.diffFromLast)} dari kunjungan terakhir (waspada diskon palsu)`;
+        } else {
+          strip.className = "history-strip";
+          strip.textContent = "";
+        }
+      }
+    );
   }
 
   function runLiveCompare(shadow) {
@@ -702,6 +982,10 @@
   function renderApiResults(container, data, fromSessionCache) {
     const parts = [];
 
+    if (data.meta?.stale) {
+      parts.push(`<div class="stale-note">Data beberapa jam lalu • Memperbarui di latar belakang...</div>`);
+    }
+
     if (data.partial && Array.isArray(data.failed_sources) && data.failed_sources.length > 0) {
       parts.push(
         `<div class="status-box status-warn">Sebagian marketplace gagal/timeout (${escapeHtml(
@@ -710,17 +994,26 @@
       );
     }
 
-    const rawResults = Array.isArray(data.results) ? [...data.results] : [];
-    if (rawResults.length === 0) {
+    let results = Array.isArray(data.results) ? [...data.results] : [];
+    if (officialOnly) {
+      results = results.filter((item) => Boolean(item.is_official));
+    }
+
+    if (results.length === 0) {
+      currentDisplayedResults = [];
       parts.push(
-        `<div class="status-box">Tidak ditemukan produk identik. Edit kata kunci di atas atau coba Mode Cepat.</div>`
+        `<div class="status-box">${
+          officialOnly
+            ? "Tidak ada toko Official/Mall yang cocok. Nonaktifkan filter Official atau edit kata kunci."
+            : "Tidak ditemukan produk identik. Edit kata kunci di atas atau coba Mode Cepat."
+        }</div>`
       );
       container.innerHTML = parts.join("");
       return;
     }
 
     if (currentSortMode === "best_match") {
-      rawResults.sort((a, b) => {
+      results.sort((a, b) => {
         const confDiff = (Number(b.match_confidence) || 0) - (Number(a.match_confidence) || 0);
         if (Math.abs(confDiff) > 0.01) return confDiff;
         if (Boolean(b.is_official) !== Boolean(a.is_official)) {
@@ -729,16 +1022,18 @@
         return (Number(a.price) || 0) - (Number(b.price) || 0);
       });
     } else {
-      rawResults.sort((a, b) => (Number(a.price) || 0) - (Number(b.price) || 0));
+      results.sort((a, b) => (Number(a.price) || 0) - (Number(b.price) || 0));
     }
 
+    currentDisplayedResults = results;
+
     const cacheLabel = fromSessionCache || data.cached ? " • Cache" : "";
-    const metaInfo = `${rawResults.length} produk cocok (${data.meta?.elapsed_ms || 0} ms${cacheLabel})`;
+    const metaInfo = `${results.length} produk cocok (${data.meta?.elapsed_ms || 0} ms${cacheLabel})`;
     parts.push(`<div class="query-meta">${escapeHtml(metaInfo)}</div>`);
 
     const anchorPrice = currentWidgetState.currentPrice || data.anchor_price || 0;
 
-    const listHtml = rawResults
+    const listHtml = results
       .slice(0, 8)
       .map((item) => {
         const mpClass = `mp-${escapeHtml(item.marketplace)}`;
@@ -747,6 +1042,7 @@
         const matchBadge = matchPct > 0 ? `<span class="shop-meta">Cocok ${matchPct}%</span>` : "";
         const discount = item.discount_percent > 0 ? ` (-${item.discount_percent}%)` : "";
         const diffBadge = renderPriceDiffBadge(item.price, anchorPrice);
+        const locBadge = getLocationBadge(item.shop_location);
         const shopMeta = item.shop_location
           ? `${item.shop_name} • ${item.shop_location}`
           : item.shop_name;
@@ -765,7 +1061,10 @@
               <span class="price">${formatRupiah(item.price)}${escapeHtml(discount)}</span>
               ${diffBadge}
             </div>
-            <div class="shop-meta">${escapeHtml(shopMeta)}</div>
+            <div class="shop-row">
+              <span class="shop-meta">${escapeHtml(shopMeta)}</span>
+              ${locBadge}
+            </div>
           </a>
         `;
       })
@@ -782,11 +1081,12 @@
     if (!marketplace || !isProductDetailPage(url, marketplace)) {
       lastProcessedUrl = url;
       lastApiResponse = null;
+      currentDisplayedResults = [];
       removeWidget();
       return;
     }
 
-    await loadRemoteSelectors();
+    await Promise.all([loadRemoteSelectors(), loadUserLocation()]);
     const info = extractProductInfo(marketplace);
     if (!info.cleanedTitle && url === lastProcessedUrl) {
       return;
@@ -804,7 +1104,8 @@
     currentWidgetState = {
       marketplace,
       cleanedTitle: info.cleanedTitle,
-      currentPrice: info.currentPrice
+      currentPrice: info.currentPrice,
+      url
     };
 
     const shadow = ensureShadowWidget();
@@ -813,6 +1114,7 @@
       info.currentPrice > 0 ? formatRupiah(info.currentPrice) : "Tidak terdeteksi"
     }`;
 
+    updatePriceHistoryBadge(shadow);
     runLiveCompare(shadow);
   }
 
@@ -821,7 +1123,6 @@
     debounceTimerId = setTimeout(evaluatePage, 600);
   }
 
-  // Keyboard shortcut: Alt + C toggles widget collapse/expand
   window.addEventListener("keydown", (e) => {
     if (e.altKey && e.key.toLowerCase() === "c") {
       const host = document.getElementById(HOST_ID);
@@ -835,7 +1136,6 @@
     }
   });
 
-  // SPA navigation hooks + lightweight URL-only MutationObserver
   const originalPushState = history.pushState;
   history.pushState = function (...args) {
     originalPushState.apply(this, args);

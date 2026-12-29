@@ -19,10 +19,11 @@ class Settings(BaseSettings):
     api_key: str = "cekharga-dev-secret-key"
     connector_mode: Literal["mock", "affiliate", "scraper"] = "mock"
 
-    # Upstash Redis (3 hours TTL = 10800 seconds)
+    # Upstash Redis SWR: Soft TTL = 3h (10800s), Hard TTL = 24h (86400s)
     upstash_redis_rest_url: str = ""
     upstash_redis_rest_token: str = ""
     cache_ttl_seconds: int = 10800
+    cache_hard_ttl_seconds: int = 86400
 
     # Adaptive connector timeouts (seconds)
     timeout_fast_seconds: float = 6.0

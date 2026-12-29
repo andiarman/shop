@@ -8,11 +8,12 @@ import time
 import uuid
 from collections import defaultdict, deque
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from cache import PriceCache
+from circuit_breaker import MarketplaceCircuitBreaker
 from config import Settings, get_settings
 from connectors import (
     LazadaConnector,
@@ -34,9 +35,10 @@ app = FastAPI(
 
 SERVER_START_TIME = time.monotonic()
 
-# In-memory sliding window rate limiter & in-flight request coalescing
+# In-memory sliding window rate limiter, in-flight coalescing & circuit breaker
 _rate_buckets: dict[str, deque[float]] = defaultdict(deque)
 _in_flight_requests: dict[str, asyncio.Task] = {}
+circuit_breaker = MarketplaceCircuitBreaker(failure_threshold=3, recovery_seconds=300.0)
 
 # Strict CORS regex for Chrome/Brave extensions and localhost
 app.add_middleware(
@@ -55,6 +57,7 @@ class CompareMeta(BaseModel):
     after_anchor_filter: int
     after_ai_match: int
     elapsed_ms: int
+    stale: bool = False
     filter_stats: dict[str, int] = Field(default_factory=dict)
 
 
@@ -136,6 +139,7 @@ async def detailed_health_check(
         "redis": redis_status,
         "connector_mode": settings.connector_mode,
         "uptime_seconds": round(time.monotonic() - SERVER_START_TIME, 2),
+        "circuit_breakers": circuit_breaker.snapshot(),
     }
 
 
@@ -147,29 +151,39 @@ async def _execute_compare_pipeline(
     cache_key: str,
     settings: Settings,
 ) -> CompareResponse:
-    """Run parallel marketplace fetch, anchor filter, deterministic matcher, and cache write."""
+    """Run parallel marketplace fetch with circuit breaker, deterministic matcher, and cache write."""
     started = time.perf_counter()
-    connectors = [
+    all_connectors = [
         TokopediaConnector(settings),
         ShopeeConnector(settings),
         LazadaConnector(settings),
     ]
     timeout_sec = settings.active_connector_timeout
 
-    tasks = [
-        _run_connector_with_timeout(conn, q, current_price, timeout_sec)
-        for conn in connectors
-    ]
-    raw_outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-
-    candidates: list[ProductCandidate] = []
+    active_connectors = []
     failed_sources: list[str] = []
 
-    for conn, outcome in zip(connectors, raw_outcomes):
+    for conn in all_connectors:
+        if circuit_breaker.allow_request(conn.marketplace):
+            active_connectors.append(conn)
+        else:
+            logger.warning("Connector %s skipped (circuit_open)", conn.marketplace)
+            failed_sources.append(f"{conn.marketplace}:circuit_open")
+
+    tasks = [
+        _run_connector_with_timeout(conn, q, current_price, timeout_sec)
+        for conn in active_connectors
+    ]
+    raw_outcomes = await asyncio.gather(*tasks, return_exceptions=True) if tasks else []
+
+    candidates: list[ProductCandidate] = []
+    for conn, outcome in zip(active_connectors, raw_outcomes):
         if isinstance(outcome, Exception):
             logger.warning("Connector %s failed/timed out: %s", conn.marketplace, outcome)
+            circuit_breaker.record_failure(conn.marketplace)
             failed_sources.append(conn.marketplace)
         else:
+            circuit_breaker.record_success(conn.marketplace)
             candidates.extend(outcome)
 
     total_candidates = len(candidates)
@@ -195,6 +209,7 @@ async def _execute_compare_pipeline(
             after_anchor_filter=total_candidates - filter_stats["dropped_anchor"],
             after_ai_match=len(sorted_results),
             elapsed_ms=elapsed_ms,
+            stale=False,
             filter_stats=filter_stats,
         ),
     )
@@ -203,6 +218,30 @@ async def _execute_compare_pipeline(
         await cache.set(cache_key, response.model_dump())
 
     return response
+
+
+async def _run_coalesced_pipeline(
+    q: str,
+    source: MarketplaceName,
+    current_price: int,
+    cache: PriceCache,
+    cache_key: str,
+    settings: Settings,
+) -> CompareResponse:
+    """Execute or join an existing in-flight comparison task for cache_key."""
+    existing_task = _in_flight_requests.get(cache_key)
+    if existing_task and not existing_task.done():
+        return await asyncio.shield(existing_task)
+
+    task = asyncio.create_task(
+        _execute_compare_pipeline(q, source, current_price, cache, cache_key, settings)
+    )
+    _in_flight_requests[cache_key] = task
+    try:
+        return await asyncio.shield(task)
+    finally:
+        if _in_flight_requests.get(cache_key) is task and task.done():
+            _in_flight_requests.pop(cache_key, None)
 
 
 def _log_compare_event(
@@ -233,22 +272,28 @@ def _log_compare_event(
 
 @app.get("/api/compare", response_model=CompareResponse)
 async def compare_prices(
+    background_tasks: BackgroundTasks,
     q: str = Query(..., min_length=2, max_length=200, description="Cleaned product title"),
     source: MarketplaceName = Query(..., description="Origin marketplace"),
     current_price: int = Query(default=0, ge=0, description="Anchor price in IDR"),
     _api_key: str = Depends(verify_api_key),
     settings: Settings = Depends(get_settings),
 ) -> CompareResponse:
-    """Aggregate prices from Tokopedia, Shopee, and Lazada with cache & request coalescing."""
+    """Aggregate prices with SWR caching, circuit breaker, and request coalescing."""
     req_started = time.perf_counter()
     request_id = uuid.uuid4().hex[:12]
     cache = PriceCache(settings)
     cache_key = cache.build_key(q, source, current_price, settings.connector_mode)
 
-    cached_payload = await cache.get(cache_key)
+    cached_payload, is_stale = await cache.get(cache_key)
     if cached_payload:
         cached_payload["cached"] = True
         resp = CompareResponse(**cached_payload)
+        resp.meta.stale = is_stale
+        if is_stale:
+            background_tasks.add_task(
+                _run_coalesced_pipeline, q, source, current_price, cache, cache_key, settings
+            )
         _log_compare_event(
             request_id=request_id,
             query=q,
@@ -260,37 +305,14 @@ async def compare_prices(
         )
         return resp
 
-    # In-flight request coalescing: deduplicate concurrent identical queries
-    existing_task = _in_flight_requests.get(cache_key)
-    if existing_task and not existing_task.done():
-        resp = await asyncio.shield(existing_task)
-        _log_compare_event(
-            request_id=request_id,
-            query=q,
-            source=source,
-            cache_hit=False,
-            duration_ms=int((time.perf_counter() - req_started) * 1000),
-            failed_sources=resp.failed_sources,
-            filter_stats=resp.meta.filter_stats,
-        )
-        return resp
-
-    task = asyncio.create_task(
-        _execute_compare_pipeline(q, source, current_price, cache, cache_key, settings)
+    resp = await _run_coalesced_pipeline(q, source, current_price, cache, cache_key, settings)
+    _log_compare_event(
+        request_id=request_id,
+        query=q,
+        source=source,
+        cache_hit=False,
+        duration_ms=int((time.perf_counter() - req_started) * 1000),
+        failed_sources=resp.failed_sources,
+        filter_stats=resp.meta.filter_stats,
     )
-    _in_flight_requests[cache_key] = task
-    try:
-        resp = await asyncio.shield(task)
-        _log_compare_event(
-            request_id=request_id,
-            query=q,
-            source=source,
-            cache_hit=False,
-            duration_ms=int((time.perf_counter() - req_started) * 1000),
-            failed_sources=resp.failed_sources,
-            filter_stats=resp.meta.filter_stats,
-        )
-        return resp
-    finally:
-        if _in_flight_requests.get(cache_key) is task and task.done():
-            _in_flight_requests.pop(cache_key, None)
+    return resp

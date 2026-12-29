@@ -1,16 +1,28 @@
 // CekHarga ID — MV3 Service Worker (background.js)
-// Uses chrome.storage.session for ephemeral cache (never in-memory Map)
+// Session cache, remote selectors, price history (FIFO), watchlist & notifications
 
 const DEFAULT_SETTINGS = {
   backendUrl: "http://localhost:8000",
   apiKey: "",
+  userLocation: "",
   githubRepo: "andiarman/shop"
 };
 
 const SESSION_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const UPDATE_CHECK_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 const SELECTORS_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const PRICE_SNAPSHOT_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12 hours
+
 const UPDATE_ALARM_NAME = "cekharga_daily_update_check";
+const WATCHLIST_ALARM_NAME = "cekharga_watchlist_check";
+
+const PRICE_HISTORY_KEY = "price_history_v1";
+const MAX_HISTORY_PRODUCTS = 500;
+const MAX_SNAPSHOTS_PER_PRODUCT = 30;
+
+const WATCHLIST_KEY = "watchlist_v1";
+const MAX_WATCHLIST_ITEMS = 25;
+const NOTIFICATION_URLS_KEY = "notification_urls_v1";
 
 const FALLBACK_SELECTORS = {
   tokopedia: {
@@ -30,10 +42,10 @@ const FALLBACK_SELECTORS = {
   }
 };
 
-/**
- * Compare two SemVer strings (e.g., "1.2.0" vs "1.1.9").
- * Returns 1 if a > b, -1 if a < b, 0 if equal.
- */
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function compareSemver(a, b) {
   const pa = String(a || "0.0.0").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
   const pb = String(b || "0.0.0").replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
@@ -47,29 +59,30 @@ function compareSemver(a, b) {
   return 0;
 }
 
-/**
- * Load user settings from chrome.storage.sync.
- */
+function normalizeProductUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
+  } catch {
+    return String(rawUrl || "").split("?")[0];
+  }
+}
+
 async function getSettings() {
   const stored = await chrome.storage.sync.get(DEFAULT_SETTINGS);
   return {
     backendUrl: (stored.backendUrl || DEFAULT_SETTINGS.backendUrl).replace(/\/+$/, ""),
     apiKey: (stored.apiKey || "").trim(),
+    userLocation: (stored.userLocation || "").trim(),
     githubRepo: (stored.githubRepo || DEFAULT_SETTINGS.githubRepo).trim()
   };
 }
 
-/**
- * Build deterministic session cache key.
- */
 function makeCacheKey(source, query, currentPrice) {
   const normalizedQ = String(query || "").toLowerCase().trim().replace(/\s+/g, " ");
   return `cmp:${source}:${normalizedQ}:${Number(currentPrice) || 0}`;
 }
 
-/**
- * Read cached comparison result from chrome.storage.session.
- */
 async function getSessionCache(key) {
   const result = await chrome.storage.session.get(key);
   const entry = result[key];
@@ -81,9 +94,6 @@ async function getSessionCache(key) {
   return entry.data;
 }
 
-/**
- * Save comparison result to chrome.storage.session.
- */
 async function setSessionCache(key, data) {
   await chrome.storage.session.set({
     [key]: {
@@ -93,10 +103,7 @@ async function setSessionCache(key, data) {
   });
 }
 
-/**
- * Fetch price comparison from FastAPI backend with X-API-Key header.
- */
-async function handleComparePrices({ query, source, currentPrice }) {
+async function handleComparePrices({ query, source, currentPrice }, bypassSessionCache = false) {
   const settings = await getSettings();
 
   if (!settings.backendUrl || !settings.apiKey) {
@@ -108,13 +115,15 @@ async function handleComparePrices({ query, source, currentPrice }) {
   }
 
   const cacheKey = makeCacheKey(source, query, currentPrice);
-  const cachedData = await getSessionCache(cacheKey);
-  if (cachedData) {
-    return {
-      ok: true,
-      fromSessionCache: true,
-      data: { ...cachedData, cached: true }
-    };
+  if (!bypassSessionCache) {
+    const cachedData = await getSessionCache(cacheKey);
+    if (cachedData) {
+      return {
+        ok: true,
+        fromSessionCache: true,
+        data: { ...cachedData, cached: true }
+      };
+    }
   }
 
   const params = new URLSearchParams({
@@ -175,10 +184,6 @@ async function handleComparePrices({ query, source, currentPrice }) {
   }
 }
 
-/**
- * Open cheapest-sorted search tabs in the user's browser (Mode Cepat).
- * Uses user's existing browser session (bypasses Shopee login-wall for backend).
- */
 async function handleQuickCompare({ query, marketplaces }) {
   const encoded = encodeURIComponent(query);
   const urlMap = {
@@ -204,8 +209,175 @@ async function handleQuickCompare({ query, marketplaces }) {
 }
 
 /**
- * Check GitHub Releases API for newer extension version (cached 24h in chrome.storage.local).
+ * Record local price snapshot (FIFO max 500 products, max 30 points/product) & detect fake discounts.
  */
+async function recordPriceSnapshot({ url, title, price, marketplace }) {
+  const numericPrice = Math.round(Number(price) || 0);
+  if (!url || numericPrice <= 0) {
+    return { ok: false };
+  }
+
+  const normalizedUrl = normalizeProductUrl(url);
+  const stored = await chrome.storage.local.get(PRICE_HISTORY_KEY);
+  const history = Array.isArray(stored[PRICE_HISTORY_KEY]) ? stored[PRICE_HISTORY_KEY] : [];
+
+  const idx = history.findIndex((entry) => entry.url === normalizedUrl);
+  const now = Date.now();
+  let entry;
+
+  if (idx >= 0) {
+    entry = history[idx];
+    // Move to end for FIFO recency order
+    history.splice(idx, 1);
+  } else {
+    entry = {
+      url: normalizedUrl,
+      marketplace,
+      title: String(title || "").slice(0, 140),
+      snapshots: []
+    };
+  }
+
+  const snapshots = Array.isArray(entry.snapshots) ? entry.snapshots : [];
+  const lastSnap = snapshots.length > 0 ? snapshots[snapshots.length - 1] : null;
+  const previousPrice = lastSnap ? lastSnap.price : numericPrice;
+
+  const shouldAppend =
+    !lastSnap ||
+    lastSnap.price !== numericPrice ||
+    now - lastSnap.ts >= PRICE_SNAPSHOT_INTERVAL_MS;
+
+  if (shouldAppend) {
+    snapshots.push({ price: numericPrice, ts: now });
+    while (snapshots.length > MAX_SNAPSHOTS_PER_PRODUCT) {
+      snapshots.shift();
+    }
+  }
+
+  entry.title = String(title || entry.title || "").slice(0, 140);
+  entry.snapshots = snapshots;
+  history.push(entry);
+
+  while (history.length > MAX_HISTORY_PRODUCTS) {
+    history.shift();
+  }
+
+  await chrome.storage.local.set({ [PRICE_HISTORY_KEY]: history });
+
+  const allPrices = snapshots.map((s) => s.price);
+  const minPrice = allPrices.length > 0 ? Math.min(...allPrices) : numericPrice;
+  const diffFromLast = lastSnap ? numericPrice - previousPrice : 0;
+  const isLowestRecorded = snapshots.length >= 2 && numericPrice <= minPrice;
+
+  return {
+    ok: true,
+    snapshotCount: snapshots.length,
+    minPrice,
+    previousPrice,
+    diffFromLast,
+    isLowestRecorded
+  };
+}
+
+/**
+ * Watchlist CRUD & 6-hour price drop checker.
+ */
+async function getWatchlist() {
+  const stored = await chrome.storage.local.get(WATCHLIST_KEY);
+  return Array.isArray(stored[WATCHLIST_KEY]) ? stored[WATCHLIST_KEY] : [];
+}
+
+async function addWatchlistItem({ url, query, source, currentPrice, targetPrice }) {
+  const normalizedUrl = normalizeProductUrl(url);
+  const target = Math.max(100, Math.round(Number(targetPrice) || 0));
+  const list = await getWatchlist();
+
+  const existingIdx = list.findIndex((item) => item.id === normalizedUrl);
+  const newItem = {
+    id: normalizedUrl,
+    url,
+    query: String(query || "").trim(),
+    source,
+    currentPrice: Math.round(Number(currentPrice) || 0),
+    targetPrice: target,
+    lastNotifiedPrice: null,
+    createdAt: Date.now()
+  };
+
+  if (existingIdx >= 0) {
+    list[existingIdx] = newItem;
+  } else {
+    if (list.length >= MAX_WATCHLIST_ITEMS) {
+      list.shift();
+    }
+    list.push(newItem);
+  }
+
+  await chrome.storage.local.set({ [WATCHLIST_KEY]: list });
+  return { ok: true, items: list };
+}
+
+async function removeWatchlistItem(id) {
+  const list = await getWatchlist();
+  const filtered = list.filter((item) => item.id !== id);
+  await chrome.storage.local.set({ [WATCHLIST_KEY]: filtered });
+  return { ok: true, items: filtered };
+}
+
+async function runWatchlistCheck() {
+  const list = await getWatchlist();
+  if (list.length === 0) return;
+
+  const notifUrlStore = await chrome.storage.local.get(NOTIFICATION_URLS_KEY);
+  const notifUrls = notifUrlStore[NOTIFICATION_URLS_KEY] || {};
+  let updated = false;
+
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i];
+    const res = await handleComparePrices(
+      {
+        query: item.query,
+        source: item.source,
+        currentPrice: item.currentPrice
+      },
+      true
+    );
+
+    if (res.ok && Array.isArray(res.data?.results) && res.data.results.length > 0) {
+      const cheapest = res.data.results[0];
+      if (
+        cheapest.price > 0 &&
+        cheapest.price <= item.targetPrice &&
+        item.lastNotifiedPrice !== cheapest.price
+      ) {
+        const notifId = `cekharga_drop_${Date.now()}_${i}`;
+        notifUrls[notifId] = cheapest.url;
+        item.lastNotifiedPrice = cheapest.price;
+        updated = true;
+
+        chrome.notifications.create(notifId, {
+          type: "basic",
+          iconUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+          title: `Turun Harga! ${item.query.slice(0, 48)}`,
+          message: `Di ${String(cheapest.marketplace).toUpperCase()}: Rp${cheapest.price.toLocaleString("id-ID")} (Target: Rp${item.targetPrice.toLocaleString("id-ID")}). Klik untuk buka!`,
+          priority: 2
+        });
+      }
+    }
+
+    if (i < list.length - 1) {
+      await sleep(2000); // 2s delay between items to respect backend rate limit
+    }
+  }
+
+  if (updated) {
+    await chrome.storage.local.set({
+      [WATCHLIST_KEY]: list,
+      [NOTIFICATION_URLS_KEY]: notifUrls
+    });
+  }
+}
+
 async function checkForUpdates(force = false) {
   const currentVersion = chrome.runtime.getManifest().version;
   const settings = await getSettings();
@@ -287,9 +459,6 @@ async function updateActionBadge(hasUpdate) {
   }
 }
 
-/**
- * Fetch remote selectors.json from GitHub raw URL (cached 24h in chrome.storage.local).
- */
 async function getRemoteSelectors(force = false) {
   const settings = await getSettings();
   const repo = settings.githubRepo;
@@ -338,9 +507,23 @@ async function getRemoteSelectors(force = false) {
   }
 }
 
+// Notification click handler -> open cheapest product URL
+chrome.notifications.onClicked.addListener(async (notificationId) => {
+  const stored = await chrome.storage.local.get(NOTIFICATION_URLS_KEY);
+  const map = stored[NOTIFICATION_URLS_KEY] || {};
+  const targetUrl = map[notificationId];
+  if (targetUrl) {
+    await chrome.tabs.create({ url: targetUrl, active: true });
+    delete map[notificationId];
+    await chrome.storage.local.set({ [NOTIFICATION_URLS_KEY]: map });
+  }
+  chrome.notifications.clear(notificationId);
+});
+
 // Lifecycle & Alarm listeners
 chrome.runtime.onInstalled.addListener(() => {
   chrome.alarms.create(UPDATE_ALARM_NAME, { periodInMinutes: 60 * 24 });
+  chrome.alarms.create(WATCHLIST_ALARM_NAME, { periodInMinutes: 360 });
   checkForUpdates(false);
   getRemoteSelectors(true);
 });
@@ -354,6 +537,8 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === UPDATE_ALARM_NAME) {
     checkForUpdates(false);
     getRemoteSelectors(true);
+  } else if (alarm.name === WATCHLIST_ALARM_NAME) {
+    runWatchlistCheck();
   }
 });
 
@@ -385,6 +570,26 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === "GET_SELECTORS") {
     getRemoteSelectors(Boolean(message.force)).then(sendResponse);
+    return true;
+  }
+
+  if (message.type === "RECORD_PRICE_SNAPSHOT") {
+    recordPriceSnapshot(message.payload || {}).then(sendResponse);
+    return true;
+  }
+
+  if (message.type === "ADD_WATCHLIST") {
+    addWatchlistItem(message.payload || {}).then(sendResponse);
+    return true;
+  }
+
+  if (message.type === "GET_WATCHLIST") {
+    getWatchlist().then((items) => sendResponse({ ok: true, items }));
+    return true;
+  }
+
+  if (message.type === "REMOVE_WATCHLIST") {
+    removeWatchlistItem(message.id).then(sendResponse);
     return true;
   }
 
